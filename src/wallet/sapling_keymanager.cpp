@@ -1404,6 +1404,24 @@ std::vector<std::pair<uint256, SaplingNoteData>> SaplingKeyManager::GetUnspentNo
     return result;
 }
 
+std::vector<std::pair<uint256, SaplingNoteData>> SaplingKeyManager::GetUnspentNotesWithKeys() const
+{
+    LOCK(cs);
+    std::vector<std::pair<uint256, SaplingNoteData>> result;
+    for (const auto& [key, nd] : mapSaplingNotes) {
+        if (!nd.isSpent && nd.blockHeight >= 0 && !nd.witnessData.empty() && !m_reservedNotes.count(key)) {
+            result.emplace_back(key, nd);
+        }
+    }
+    return result;
+}
+
+std::set<sapling::SaplingIncomingViewingKey> SaplingKeyManager::GetInternalIvks() const
+{
+    LOCK(cs);
+    return InternalIvks();
+}
+
 void SaplingKeyManager::ZapNotesByTxid(const std::set<uint256>& txids, WalletBatch* batch)
 {
     LOCK(cs);
