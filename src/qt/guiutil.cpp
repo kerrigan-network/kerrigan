@@ -283,7 +283,7 @@ static std::string DummyAddress(const CChainParams &params)
     return "";
 }
 
-void setupAddressWidget(QValidatedLineEdit *widget, QWidget *parent, bool fAllowURI)
+void setupAddressWidget(QValidatedLineEdit *widget, QWidget *parent, bool fAllowURI, bool fAllowSapling)
 {
     parent->setFocusProxy(widget);
 
@@ -292,7 +292,7 @@ void setupAddressWidget(QValidatedLineEdit *widget, QWidget *parent, bool fAllow
     widget->setPlaceholderText(QObject::tr("Enter a Kerrigan address (e.g. %1)").arg(
         QString::fromStdString(DummyAddress(Params()))));
     widget->setValidator(new BitcoinAddressEntryValidator(parent, fAllowURI));
-    widget->setCheckValidator(new BitcoinAddressCheckValidator(parent));
+    widget->setCheckValidator(new BitcoinAddressCheckValidator(parent, fAllowSapling));
 }
 
 void setupAppearance(QWidget* parent, OptionsModel* model)
