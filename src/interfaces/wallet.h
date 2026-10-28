@@ -265,6 +265,10 @@ public:
     //! Get all shielded notes (spent + unspent) for the history view.
     virtual std::vector<ShieldedNoteInfo> getShieldedNoteHistory() = 0;
 
+    //! Notes transaction @p txid paid to the wallet's own addresses, spent or
+    //! not (change to its internal addresses is left out).
+    virtual std::vector<ShieldedNoteInfo> getShieldedNotesForTx(const uint256& txid) = 0;
+
     //! Sapling notes the wallet can spend, with at least @p minconf confirmations.
     virtual std::vector<wallet::SaplingSpendableNote> listSpendableSaplingNotes(int minconf) = 0;
 
