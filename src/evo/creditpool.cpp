@@ -124,11 +124,13 @@ std::optional<CCreditPool> CCreditPoolManager::GetFromCache(const CBlockIndex& b
 
     const uint256 block_hash = block_index.GetBlockHash();
     CCreditPool pool;
-    {
-        LOCK(cache_mutex);
-        if (creditPoolCache.get(block_hash, pool)) {
-            return pool;
-        }
+    if (WITH_LOCK(cache_mutex, return creditPoolCache.get(block_hash, pool))) {
+        // The pool may have been built, and cached, outside a block transaction (the miner's
+        // addPackageTxs, an RPC, the GUI), where its snapshot could not be written. Connecting
+        // the next block then only meets it here, in the cache, and never builds it again, so
+        // this is where the snapshot gets written.
+        MaybeWriteSnapshot(block_hash, block_index.nHeight, pool);
+        return pool;
     }
     if (block_index.nHeight % DISK_SNAPSHOT_PERIOD == 0) {
         if (evoDb.Read(std::make_pair(DB_CREDITPOOL_SNAPSHOT, block_hash), pool)) {
@@ -146,9 +148,20 @@ void CCreditPoolManager::AddToCache(const uint256& block_hash, int height, const
         LOCK(cache_mutex);
         creditPoolCache.insert(block_hash, pool);
     }
-    if (height % DISK_SNAPSHOT_PERIOD == 0) {
-        evoDb.Write(std::make_pair(DB_CREDITPOOL_SNAPSHOT, block_hash), pool);
-    }
+    MaybeWriteSnapshot(block_hash, height, pool);
+}
+
+void CCreditPoolManager::MaybeWriteSnapshot(const uint256& block_hash, int height, const CCreditPool& pool)
+{
+    // A snapshot only spares GetCreditPool() the walk back to the one before it, so skip it
+    // where it cannot be committed: without a block transaction on this thread. There the
+    // write would stay pending in EvoDB's current transaction, to be rolled back with the
+    // miner's own TestBlockValidity (lost: the block's connection then finds the pool cached
+    // and writes nothing), or to fail assert(curDBTransaction.IsClean()) at the next root
+    // commit if no block transaction ends first (an RPC at a snapshot height, then shutdown).
+    // GetFromCache() writes it instead, when the next block's connection meets it cached.
+    if (height % DISK_SNAPSHOT_PERIOD != 0 || !evoDb.HasActiveTransaction()) return;
+    evoDb.Write(std::make_pair(DB_CREDITPOOL_SNAPSHOT, block_hash), pool);
 }
 
 CCreditPool CCreditPoolManager::ConstructCreditPool(const gsl::not_null<const CBlockIndex*> block_index, CCreditPool prev)
