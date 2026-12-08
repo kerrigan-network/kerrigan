@@ -1446,7 +1446,7 @@ void PeerManagerImpl::ProcessBlockAvailability(NodeId nodeid)
         if (pindex && pindex->nChainWork > 0) {
             // Rank the peer's best block by nChainSealWork, the same way fork
             // choice and the tip comparisons that read pindexBestKnownBlock do.
-            if (state->pindexBestKnownBlock == nullptr || pindex->nChainSealWork >= state->pindexBestKnownBlock->nChainSealWork) {
+            if (state->pindexBestKnownBlock == nullptr || GetChainSealWork(*pindex) >= GetChainSealWork(*state->pindexBestKnownBlock)) {
                 state->pindexBestKnownBlock = pindex;
             }
             state->hashLastUnknownBlock.SetNull();
@@ -1464,7 +1464,7 @@ void PeerManagerImpl::UpdateBlockAvailability(NodeId nodeid, const uint256 &hash
     const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);
     if (pindex && pindex->nChainWork > 0) {
         // An actually better block was announced (seal-weighted; see ProcessBlockAvailability).
-        if (state->pindexBestKnownBlock == nullptr || pindex->nChainSealWork >= state->pindexBestKnownBlock->nChainSealWork) {
+        if (state->pindexBestKnownBlock == nullptr || GetChainSealWork(*pindex) >= GetChainSealWork(*state->pindexBestKnownBlock)) {
             state->pindexBestKnownBlock = pindex;
         }
     } else {
@@ -1488,7 +1488,7 @@ void PeerManagerImpl::FindNextBlocksToDownload(const Peer& peer, unsigned int co
     // Tip comparison is seal-weighted to match fork choice. The nMinimumChainWork
     // floor stays raw PoW: it is an anti-DoS constant in unweighted work, and seal
     // weighting (0.1x-2.0x) must not let a low-PoW chain clear it.
-    if (state->pindexBestKnownBlock == nullptr || state->pindexBestKnownBlock->nChainSealWork < m_chainman.ActiveChain().Tip()->nChainSealWork || state->pindexBestKnownBlock->nChainWork < nMinimumChainWork) {
+    if (state->pindexBestKnownBlock == nullptr || GetChainSealWork(*state->pindexBestKnownBlock) < GetChainSealWork(*m_chainman.ActiveChain().Tip()) || state->pindexBestKnownBlock->nChainWork < nMinimumChainWork) {
         // This peer has nothing interesting.
         return;
     }
@@ -3185,7 +3185,7 @@ void PeerManagerImpl::HeadersDirectFetchBlocks(CNode& pfrom, const Peer& peer, c
 
     // Seal-weighted: direct-fetch when the announced chain could beat our tip.
     // Headers-only entries get a neutral 1.0x seal weight in AddToBlockIndex.
-    if (CanDirectFetch() && last_header.IsValid(BLOCK_VALID_TREE) && m_chainman.ActiveChain().Tip()->nChainSealWork <= last_header.nChainSealWork) {
+    if (CanDirectFetch() && last_header.IsValid(BLOCK_VALID_TREE) && GetChainSealWork(*m_chainman.ActiveChain().Tip()) <= GetChainSealWork(last_header)) {
         std::vector<const CBlockIndex*> vToFetch;
         const CBlockIndex* pindexWalk{&last_header};
         // Calculate all the blocks we'd need to switch to last_header, up to a limit.
@@ -3261,7 +3261,7 @@ void PeerManagerImpl::UpdatePeerStateForReceivedHeaders(CNode& pfrom,
 
     // Seal-weighted, matching fork choice; m_last_block_announcement decides
     // which extra outbound peer gets dropped (EvictExtraOutboundPeers).
-    if (received_new_header && last_header.nChainSealWork > m_chainman.ActiveChain().Tip()->nChainSealWork) {
+    if (received_new_header && GetChainSealWork(last_header) > GetChainSealWork(*m_chainman.ActiveChain().Tip())) {
         nodestate->m_last_block_announcement = GetTime();
     }
 
@@ -3292,7 +3292,7 @@ void PeerManagerImpl::UpdatePeerStateForReceivedHeaders(CNode& pfrom,
     // thus always subject to eviction under the bad/lagging chain logic.
     // See ChainSyncTimeoutState.
     if (!pfrom.fDisconnect && pfrom.IsFullOutboundConn() && nodestate->pindexBestKnownBlock != nullptr) {
-        if (m_outbound_peers_with_protect_from_disconnect < MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT && nodestate->pindexBestKnownBlock->nChainSealWork >= m_chainman.ActiveChain().Tip()->nChainSealWork && !nodestate->m_chain_sync.m_protect) {
+        if (m_outbound_peers_with_protect_from_disconnect < MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT && GetChainSealWork(*nodestate->pindexBestKnownBlock) >= GetChainSealWork(*m_chainman.ActiveChain().Tip()) && !nodestate->m_chain_sync.m_protect) {
             LogPrint(BCLog::NET, "Protecting outbound peer=%d from eviction\n", pfrom.GetId());
             nodestate->m_chain_sync.m_protect = true;
             ++m_outbound_peers_with_protect_from_disconnect;
@@ -4836,7 +4836,7 @@ void PeerManagerImpl::ProcessMessage(
 
         // If this was a new header with more (seal-weighted) work than our tip,
         // update the peer's last block announcement time
-        if (received_new_header && pindex->nChainSealWork > m_chainman.ActiveChain().Tip()->nChainSealWork) {
+        if (received_new_header && GetChainSealWork(*pindex) > GetChainSealWork(*m_chainman.ActiveChain().Tip())) {
             nodestate->m_last_block_announcement = GetTime();
         }
 
@@ -4846,7 +4846,7 @@ void PeerManagerImpl::ProcessMessage(
         if (pindex->nStatus & BLOCK_HAVE_DATA) // Nothing to do here
             return;
 
-        if (pindex->nChainSealWork <= m_chainman.ActiveChain().Tip()->nChainSealWork || // We know something better (seal-weighted)
+        if (GetChainSealWork(*pindex) <= GetChainSealWork(*m_chainman.ActiveChain().Tip()) || // We know something better (seal-weighted)
                 pindex->nTx != 0) { // We had this block at some point, but pruned it
             if (fAlreadyInFlight) {
                 // We requested this block for some reason, but our mempool will probably be useless
@@ -5882,13 +5882,13 @@ void PeerManagerImpl::ConsiderEviction(CNode& pto, Peer& peer, std::chrono::seco
         // their chain has more work than ours, we should sync to it,
         // unless it's invalid, in which case we should find that out and
         // disconnect from them elsewhere).
-        if (state.pindexBestKnownBlock != nullptr && state.pindexBestKnownBlock->nChainSealWork >= m_chainman.ActiveChain().Tip()->nChainSealWork) {
+        if (state.pindexBestKnownBlock != nullptr && GetChainSealWork(*state.pindexBestKnownBlock) >= GetChainSealWork(*m_chainman.ActiveChain().Tip())) {
             if (state.m_chain_sync.m_timeout != 0s) {
                 state.m_chain_sync.m_timeout = 0s;
                 state.m_chain_sync.m_work_header = nullptr;
                 state.m_chain_sync.m_sent_getheaders = false;
             }
-        } else if (state.m_chain_sync.m_timeout == 0s || (state.m_chain_sync.m_work_header != nullptr && state.pindexBestKnownBlock != nullptr && state.pindexBestKnownBlock->nChainSealWork >= state.m_chain_sync.m_work_header->nChainSealWork)) {
+        } else if (state.m_chain_sync.m_timeout == 0s || (state.m_chain_sync.m_work_header != nullptr && state.pindexBestKnownBlock != nullptr && GetChainSealWork(*state.pindexBestKnownBlock) >= GetChainSealWork(*state.m_chain_sync.m_work_header))) {
             // Our best block known by this peer is behind our tip, and we're either noticing
             // that for the first time, OR this peer was able to catch up to some earlier point
             // where we checked against our tip.

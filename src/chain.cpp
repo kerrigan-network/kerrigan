@@ -151,6 +151,14 @@ arith_uint256 GetBlockSealProof(const CBlockIndex& block)
     return GetBlockProof(block) * arith_uint256(weight) / arith_uint256(10000);
 }
 
+arith_uint256 GetChainSealWork(const CBlockIndex& block)
+{
+    if (!block.m_seal_work_base) return block.nChainSealWork;
+    // Every block above the anchor up to this one has the neutral weight, and adds its plain proof.
+    const CBlockIndex& anchor{*block.m_seal_work_base->anchor};
+    return anchor.nChainSealWork + (block.nChainWork - anchor.nChainWork);
+}
+
 int64_t GetBlockProofEquivalentTime(const CBlockIndex& to, const CBlockIndex& from, const CBlockIndex& tip, const Consensus::Params& params)
 {
     arith_uint256 r;

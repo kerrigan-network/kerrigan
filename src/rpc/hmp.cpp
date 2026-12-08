@@ -260,7 +260,7 @@ static RPCHelpMan getsealstatus()
             result.pushKV("height", pindex->nHeight);
             result.pushKV("seal_weight", pindex->nSealWeight);
             result.pushKV("has_seal", pindex->nSealWeight > 10000);
-            result.pushKV("chain_seal_work", pindex->nChainSealWork.GetHex());
+            result.pushKV("chain_seal_work", GetChainSealWork(*pindex).GetHex());
             result.pushKV("miner_identity", pindex->hmpMinerPubKey.IsValid() ? pindex->hmpMinerPubKey.ToString() : "none");
 
             return result;

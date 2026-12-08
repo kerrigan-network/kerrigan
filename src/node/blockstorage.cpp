@@ -33,11 +33,26 @@ bool fAddressIndex = DEFAULT_ADDRESSINDEX;
 bool fTimestampIndex = DEFAULT_TIMESTAMPINDEX;
 bool fSpentIndex = DEFAULT_SPENTINDEX;
 
+/** A block whose seal weight is not known yet counts its seal work from where its parent does,
+ *  or from its parent if the parent's weight is known (see GetChainSealWork()). */
+static void InitSealWorkBase(CBlockIndex& block, bool weight_known) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    if (weight_known || block.pprev == nullptr) {
+        block.m_seal_work_base.reset();
+    } else if (block.pprev->m_seal_work_base) {
+        block.m_seal_work_base = block.pprev->m_seal_work_base;
+    } else {
+        block.m_seal_work_base = std::make_shared<SealWorkBase>(SealWorkBase{block.pprev});
+    }
+}
+
 bool CBlockIndexWorkComparator::operator()(const CBlockIndex* pa, const CBlockIndex* pb) const
 {
     // Primary: chain with most seal-weighted work wins (Hivemind HMP)
-    if (pa->nChainSealWork > pb->nChainSealWork) return false;
-    if (pa->nChainSealWork < pb->nChainSealWork) return true;
+    const arith_uint256 seal_work_a{GetChainSealWork(*pa)};
+    const arith_uint256 seal_work_b{GetChainSealWork(*pb)};
+    if (seal_work_a > seal_work_b) return false;
+    if (seal_work_a < seal_work_b) return true;
 
     // Fallback: pure PoW (pre-HMP blocks or when sealing is unavailable)
     if (pa->nChainWork > pb->nChainWork) return false;
@@ -116,8 +131,10 @@ CBlockIndex* BlockManager::AddToBlockIndex(const CBlockHeader& block, const uint
     }
     pindexNew->nTimeMax = (pindexNew->pprev ? std::max(pindexNew->pprev->nTimeMax, pindexNew->nTime) : pindexNew->nTime);
     pindexNew->nChainWork = (pindexNew->pprev ? pindexNew->pprev->nChainWork : 0) + GetBlockProof(*pindexNew);
-    // Initialize seal work from nSealWeight (default 10000 = 1.0x, updated in ConnectBlock when seal data available)
-    pindexNew->nChainSealWork = (pindexNew->pprev ? pindexNew->pprev->nChainSealWork : arith_uint256(0)) + GetBlockSealProof(*pindexNew);
+    // Initialize seal work from nSealWeight (default 10000 = 1.0x, updated in ConnectBlock when seal data
+    // available). Until then GetChainSealWork() computes it from the block's base.
+    pindexNew->nChainSealWork = (pindexNew->pprev ? GetChainSealWork(*pindexNew->pprev) : arith_uint256(0)) + GetBlockSealProof(*pindexNew);
+    InitSealWorkBase(*pindexNew, /*weight_known=*/false);
     if (nStatus & BLOCK_VALID_MASK) {
         pindexNew->RaiseValidity(nStatus);
         if (best_header == nullptr || CBlockIndexWorkComparator()(best_header, pindexNew)) {
@@ -301,8 +318,12 @@ bool BlockManager::LoadBlockIndex(const Consensus::Params& consensus_params)
         }
         previous_index = pindex;
         pindex->nChainWork = (pindex->pprev ? pindex->pprev->nChainWork : 0) + GetBlockProof(*pindex);
-        // Reconstruct nChainSealWork from persisted nSealWeight values
+        // Reconstruct nChainSealWork from persisted nSealWeight values. The weight of a block is
+        // known if ConnectBlock ran on it, which it did on its parent first.
         pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + GetBlockSealProof(*pindex);
+        InitSealWorkBase(*pindex, /*weight_known=*/pindex->pprev == nullptr ||
+                                      (!pindex->pprev->m_seal_work_base &&
+                                       ((pindex->nStatus & BLOCK_VALID_MASK) >= BLOCK_VALID_SCRIPTS || pindex->nSealWeight != 10000)));
         pindex->nTimeMax = (pindex->pprev ? std::max(pindex->pprev->nTimeMax, pindex->nTime) : pindex->nTime);
 
         // We can link the chain of blocks for which we've received transactions at some point, or
