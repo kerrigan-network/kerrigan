@@ -3206,10 +3206,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         // state (g_hmp_commitments, g_hmp_privilege) which can differ between nodes after
         // crashes, IBD ordering, or VerifyDB runs.
         if (fVerifyOnly) {
-            arith_uint256 blockProof = GetBlockProof(*pindex);
-            uint64_t clampedWeight = std::min(pindex->nSealWeight, uint64_t{20000});
-            arith_uint256 weightedProof = blockProof * arith_uint256(clampedWeight) / arith_uint256(10000);
-            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + weightedProof;
+            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + GetBlockSealProof(*pindex);
             LogPrint(BCLog::NET, "HMP: VerifyOnly at height %d, using persisted nSealWeight=%u\n",
                      pindex->nHeight, pindex->nSealWeight);
         } else {
@@ -3242,8 +3239,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         if (nHMPStage == 1) {
             // Stage 1: neutral seal weight, pure PoW chain selection
             pindex->nSealWeight = 10000;
-            arith_uint256 blockProof = GetBlockProof(*pindex);
-            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + blockProof;
+            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + GetBlockSealProof(*pindex);
             LogPrint(BCLog::NET, "HMP: Stage 1 (pure PoW) at height %d\n", pindex->nHeight);
         } else if (!block.vtx.empty() && block.vtx[0]->nVersion == 3 && block.vtx[0]->nType == TRANSACTION_COINBASE) {
             auto cbTxOpt = GetTxPayload<CCbTx>(*block.vtx[0]);
@@ -3321,8 +3317,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 // Stage 2 (commitments only): neutral seal weight, no sealing yet
                 if (nHMPStage == 2) {
                     pindex->nSealWeight = 10000;
-                    arith_uint256 blockProof = GetBlockProof(*pindex);
-                    pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + blockProof;
+                    pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + GetBlockSealProof(*pindex);
                     LogPrint(BCLog::NET, "HMP: Stage 2 (commitments open) at height %d\n", pindex->nHeight);
                 }
 
@@ -3563,10 +3558,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                     }
 
                     // Compute cumulative seal-weighted work
-                    arith_uint256 blockProof = GetBlockProof(*pindex);
-                    uint64_t clampedWeight = std::min(pindex->nSealWeight, uint64_t{20000});
-                    arith_uint256 weightedProof = blockProof * arith_uint256(clampedWeight) / arith_uint256(10000);
-                    pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + weightedProof;
+                    pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + GetBlockSealProof(*pindex);
 
                     if (!fJustCheck) {
                         setBlockIndexCandidates.insert(pindex);
@@ -3646,8 +3638,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 // empty key + no signers, leave privMinerIdentity/privSigners default
             }
             pindex->nSealWeight = 10000; // neutral, no seal data
-            arith_uint256 blockProof = GetBlockProof(*pindex);
-            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + blockProof;
+            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + GetBlockSealProof(*pindex);
         }
         } // else (!fVerifyOnly)
     }

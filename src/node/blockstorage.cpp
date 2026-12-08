@@ -117,12 +117,7 @@ CBlockIndex* BlockManager::AddToBlockIndex(const CBlockHeader& block, const uint
     pindexNew->nTimeMax = (pindexNew->pprev ? std::max(pindexNew->pprev->nTimeMax, pindexNew->nTime) : pindexNew->nTime);
     pindexNew->nChainWork = (pindexNew->pprev ? pindexNew->pprev->nChainWork : 0) + GetBlockProof(*pindexNew);
     // Initialize seal work from nSealWeight (default 10000 = 1.0x, updated in ConnectBlock when seal data available)
-    {
-        arith_uint256 blockProof = GetBlockProof(*pindexNew);
-        uint64_t clampedWeight = std::min(pindexNew->nSealWeight, uint64_t{20000});
-        arith_uint256 weightedProof = blockProof * arith_uint256(clampedWeight) / arith_uint256(10000);
-        pindexNew->nChainSealWork = (pindexNew->pprev ? pindexNew->pprev->nChainSealWork : arith_uint256(0)) + weightedProof;
-    }
+    pindexNew->nChainSealWork = (pindexNew->pprev ? pindexNew->pprev->nChainSealWork : arith_uint256(0)) + GetBlockSealProof(*pindexNew);
     if (nStatus & BLOCK_VALID_MASK) {
         pindexNew->RaiseValidity(nStatus);
         if (best_header == nullptr || CBlockIndexWorkComparator()(best_header, pindexNew)) {
@@ -307,12 +302,7 @@ bool BlockManager::LoadBlockIndex(const Consensus::Params& consensus_params)
         previous_index = pindex;
         pindex->nChainWork = (pindex->pprev ? pindex->pprev->nChainWork : 0) + GetBlockProof(*pindex);
         // Reconstruct nChainSealWork from persisted nSealWeight values
-        {
-            arith_uint256 blockProof = GetBlockProof(*pindex);
-            uint64_t clampedWeight = std::min(pindex->nSealWeight, uint64_t{20000});
-            arith_uint256 weightedProof = blockProof * arith_uint256(clampedWeight) / arith_uint256(10000);
-            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + weightedProof;
-        }
+        pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + GetBlockSealProof(*pindex);
         pindex->nTimeMax = (pindex->pprev ? std::max(pindex->pprev->nTimeMax, pindex->nTime) : pindex->nTime);
 
         // We can link the chain of blocks for which we've received transactions at some point, or

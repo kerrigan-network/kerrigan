@@ -398,6 +398,9 @@ protected:
 };
 
 arith_uint256 GetBlockProof(const CBlockIndex& block);
+/** The block's proof weighted by its seal: GetBlockProof() * nSealWeight / 10000, with nSealWeight
+ *  capped at 20000. A block's nChainSealWork is its parent's plus this. */
+arith_uint256 GetBlockSealProof(const CBlockIndex& block);
 /** Return the time it would take to redo the work difference between from and to, assuming the current hashrate corresponds to the difficulty at tip, in seconds. */
 int64_t GetBlockProofEquivalentTime(const CBlockIndex& to, const CBlockIndex& from, const CBlockIndex& tip, const Consensus::Params&);
 /** Find the forking point between two chain tips. */
