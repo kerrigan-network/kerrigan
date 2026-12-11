@@ -2963,6 +2963,18 @@ void CChainState::AddBlockIndexCandidate(CBlockIndex* pindex)
     }
 }
 
+void CChainState::AddMissingBlockIndexCandidates()
+{
+    AssertLockHeld(cs_main);
+    const CBlockIndex* tip{m_chain.Tip()};
+    if (tip == nullptr) return;
+    for (auto& [_, block_index] : m_blockman.m_block_index) {
+        if (block_index.IsValid(BLOCK_VALID_TRANSACTIONS) && !(block_index.nStatus & BLOCK_CONFLICT_CHAINLOCK) && block_index.HaveTxsDownloaded() && !setBlockIndexCandidates.value_comp()(&block_index, tip)) {
+            AddBlockIndexCandidate(&block_index);
+        }
+    }
+}
+
 void CChainState::UpdateChainSealWork(CBlockIndex* pindex, bool fJustCheck)
 {
     AssertLockHeld(cs_main);
@@ -3022,7 +3034,12 @@ void CChainState::UpdateChainSealWork(CBlockIndex* pindex, bool fJustCheck)
     // and the ones m_offtip_candidates notes, keep their value and could change places with the
     // ones that move: take those out of setBlockIndexCandidates, and put them back after.
     // The ones on top of pindex are on top of the tip, its parent, and need no note any more.
+    // With a UTXO snapshot, the other chainstate's candidates are blocks of the same index, with
+    // no notes for this one to go by: take them all out and put them back. Only unit tests get
+    // there (no network has snapshot data), and slowly: the background chainstate weighs blocks
+    // the snapshot chainstate recorded as neutral, and each change walks the known blocks above.
     std::vector<CBlockIndex*> kept;
+    std::vector<std::pair<CChainState*, std::vector<CBlockIndex*>>> other_candidates;
     if (new_work != old_work) {
         const bool parent_is_tip{parent != nullptr && parent == m_chain.Tip()};
         for (auto it = m_offtip_candidates.begin(); it != m_offtip_candidates.end();) {
@@ -3034,6 +3051,12 @@ void CChainState::UpdateChainSealWork(CBlockIndex* pindex, bool fJustCheck)
             }
         }
         for (CBlockIndex* candidate : kept) setBlockIndexCandidates.erase(candidate);
+        for (CChainState* chainstate : m_chainman.GetAll()) {
+            if (chainstate == this) continue;
+            auto& candidates{chainstate->setBlockIndexCandidates};
+            other_candidates.emplace_back(chainstate, std::vector<CBlockIndex*>(candidates.begin(), candidates.end()));
+            candidates.clear();
+        }
     }
 
     if (base) {
@@ -3075,6 +3098,27 @@ void CChainState::UpdateChainSealWork(CBlockIndex* pindex, bool fJustCheck)
     }
 
     for (CBlockIndex* candidate : kept) setBlockIndexCandidates.insert(candidate);
+    for (auto& [chainstate, candidates] : other_candidates) {
+        chainstate->setBlockIndexCandidates.insert(candidates.begin(), candidates.end());
+    }
+
+    // m_best_header is compared only as headers are indexed. The headers on top of pindex gained:
+    // if the best header is not among them, one of them may sort above it now. (Were it among
+    // them and they lost, a header elsewhere could sort above it instead; finding that one takes
+    // a walk of the whole index, and the best header is a hint, as InvalidChainFound() leaves
+    // it: it waits for the next header.)
+    CBlockIndex*& best_header{m_chainman.m_best_header};
+    if (new_work > old_work && best_header && best_header->GetAncestor(pindex->nHeight) != pindex) {
+        std::vector<CBlockIndex*> walk{pindex};
+        while (!walk.empty()) {
+            CBlockIndex* block{walk.back()};
+            walk.pop_back();
+            if (!block->IsValid(BLOCK_VALID_TREE)) continue;
+            if (CBlockIndexWorkComparator()(best_header, block)) best_header = block;
+            const auto children{m_blockman.m_prev_block_index.equal_range(block->GetBlockHash())};
+            for (auto it = children.first; it != children.second; ++it) walk.push_back(it->second);
+        }
+    }
 }
 
 /** Apply the effects of this block (with given index) on the UTXO set represented by coins.
@@ -3748,6 +3792,11 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                     LogPrint(BCLog::NET, "HMP: Stage %d at height %d (seal weight=%u)\n",
                              nHMPStage, pindex->nHeight, pindex->nSealWeight);
                 }
+            } else {
+                // A coinbase older than HMP_SEAL: cbtx.cpp requires HMP_SEAL only once V20 is
+                // active too, and a regtest -dip3params can leave V20 behind HMP. No seal data:
+                // the block keeps the weight it was indexed with, recorded as known all the same.
+                UpdateChainSealWork(pindex, fJustCheck);
             }
         } else {
             // HMP deployed + spork active, but coinbase is not HMP format.
@@ -4954,6 +5003,15 @@ bool CChainState::ActivateBestChainStep(BlockValidationState& state, CBlockIndex
     }
 
     if (fBlocksDisconnected) {
+        // A block that had its data while it sorted below the tip is not a candidate, and a
+        // reorganisation can take the tip below it: the chain this step switched to sorted above
+        // the old one by the neutral weight of blocks ConnectBlock had not run on, but they can
+        // come out unsealed or penalized, and blocks connected again move the blocks on top of
+        // them. Make those blocks candidates again, as a restart would; like the old tip, which
+        // still is one, they are switched to by the next ActivateBestChain(). Without a
+        // disconnection the tip only rises, and the blocks that move are on top of the old one,
+        // candidates already.
+        if (this == &m_chainman.ActiveChainstate()) AddMissingBlockIndexCandidates();
         // If any blocks were disconnected, disconnectpool may be non empty.  Add
         // any disconnected transactions back to the mempool.
         MaybeUpdateMempoolForReorg(disconnectpool, true);

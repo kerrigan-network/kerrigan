@@ -355,4 +355,76 @@ BOOST_AUTO_TEST_CASE(candidates_next_to_a_connecting_block_stay_ordered)
     chainstate.CheckBlockIndex();
 }
 
+BOOST_AUTO_TEST_CASE(best_header_follows_headers_that_gain)
+{
+    LOCK(::cs_main);
+    ChainstateManager& chainman{*m_node.chainman};
+    CBlockIndex* tip{Chainstate().m_chain.Tip()};
+
+    // Two branches of headers on the tip: a1..a4, the best header, and b1..b3, one shorter.
+    CBlockIndex* a{tip};
+    for (uint32_t n = 1; n <= 4; ++n) a = AddHeader(a, 100 + n);
+    std::vector<CBlockIndex*> b{tip};
+    for (uint32_t n = 1; n <= 3; ++n) b.push_back(AddHeader(b.back(), 200 + n));
+    BOOST_REQUIRE(chainman.m_best_header == a);
+
+    // b1 and b2 connect with seals worth 2x: b3 gains two blocks' proof and passes a4, and is
+    // the best header now, without another header to compare it.
+    Weigh(b[1], 20000);
+    Weigh(b[2], 20000);
+    BOOST_REQUIRE(node::CBlockIndexWorkComparator()(a, b[3]));
+    BOOST_CHECK(chainman.m_best_header == b[3]);
+    CheckSealWorkFollowsParents();
+}
+
+BOOST_AUTO_TEST_CASE(block_the_tip_falls_below_becomes_a_candidate)
+{
+    // x1 has its data and sorts below the tip m1, so it is not a candidate. Then m1 comes out
+    // lighter, as the blocks a reorganisation connects can, and ends below x1.
+    CChainState& chainstate{Chainstate()};
+    CBlockIndex* base{WITH_LOCK(::cs_main, return chainstate.m_chain.Tip())};
+    CreateAndProcessBlock({}, ScriptFor(coinbaseKey));
+    CBlockIndex* x1{WITH_LOCK(::cs_main, return chainstate.m_chain.Tip())};
+    {
+        BlockValidationState state;
+        BOOST_REQUIRE(chainstate.InvalidateBlock(state, x1));
+    }
+    CKey other_key;
+    other_key.MakeNewKey(true);
+    CreateAndProcessBlock({}, ScriptFor(other_key));
+    {
+        LOCK(::cs_main);
+        CBlockIndex* m1{chainstate.m_chain.Tip()};
+        BOOST_REQUIRE(m1->pprev == base && m1 != x1);
+        chainstate.ResetBlockFailureFlags(x1);
+        const auto& candidates{chainstate.setBlockIndexCandidates};
+
+        // m1 connects with a seal worth 2x: x1 sorts below it and drops out of the candidates.
+        Weigh(m1, 20000);
+        chainstate.PruneBlockIndexCandidates();
+        BOOST_REQUIRE(candidates.count(x1) == 0);
+        chainstate.CheckBlockIndex();
+
+        // m1 connects again, penalized to 0.1x: x1 sorts above the tip and is not a candidate,
+        // until the whole index is looked through as ActivateBestChainStep() does after a
+        // disconnection, and as a restart would.
+        Weigh(m1, 1000);
+        BOOST_REQUIRE(node::CBlockIndexWorkComparator()(m1, x1));
+        BOOST_REQUIRE(candidates.count(x1) == 0);
+        chainstate.AddMissingBlockIndexCandidates();
+        BOOST_CHECK(candidates.count(x1) == 1);
+        BOOST_CHECK(candidates.count(m1) == 1);
+        BOOST_CHECK(chainstate.m_offtip_candidates.count(x1) == 1);
+        CheckCandidatesOrdered();
+    }
+    chainstate.CheckBlockIndex();
+
+    BlockValidationState state;
+    BOOST_REQUIRE(chainstate.ActivateBestChain(state));
+    LOCK(::cs_main);
+    BOOST_CHECK(chainstate.m_chain.Tip() == x1);
+    CheckSealWorkFollowsParents();
+    chainstate.CheckBlockIndex();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

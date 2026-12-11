@@ -595,6 +595,10 @@ public:
      *  of the tip (see UpdateChainSealWork()). */
     void AddBlockIndexCandidate(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+    /** Add every block to setBlockIndexCandidates that could be one: valid, with its data and
+     *  its ancestors', and sorting at least as high as the tip. Walks the whole block index. */
+    void AddMissingBlockIndexCandidates() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
     /** Every entry of setBlockIndexCandidates that is not on top of the tip, and possibly some
      *  that are, or that are no longer in the set. */
     std::set<CBlockIndex*> m_offtip_candidates GUARDED_BY(cs_main);
