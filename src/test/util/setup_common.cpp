@@ -69,6 +69,7 @@
 #include <masternode/payments.h>
 #include <masternode/sync.h>
 #include <netfulfilledman.h>
+#include <sapling/sapling_tx_payload.h>
 #include <spork.h>
 #include <stats/client.h>
 
@@ -557,6 +558,13 @@ CBlock TestChainSetup::CreateBlock(
             for (const CTxIn& txin : tx.vin) {
                 const Coin& coin = view.AccessCoin(txin.prevout);
                 if (!coin.IsSpent()) value_in += coin.out.nValue;
+            }
+            // As in CheckTxInputs: a Sapling transaction's value balance is
+            // what leaves (> 0) or enters (< 0) the shielded pool.
+            if (tx.nType == TRANSACTION_SAPLING) {
+                if (const auto payload = GetTxPayload<SaplingTxPayload>(tx.vExtraPayload)) {
+                    value_in += payload->valueBalance;
+                }
             }
             if (value_in > tx.GetValueOut()) {
                 fees += value_in - tx.GetValueOut();

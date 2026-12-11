@@ -14,6 +14,7 @@
 #include <sapling/sapling_tx_payload.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
+#include <validationinterface.h>
 #include <wallet/context.h>
 #include <wallet/fees.h>
 #include <wallet/sapling_keymanager.h>
@@ -441,6 +442,51 @@ BOOST_AUTO_TEST_CASE(interface_send_carries_memo)
     BOOST_CHECK_EQUAL(out.value, COIN);
     BOOST_CHECK(std::equal(memo.begin(), memo.end(), out.memo.begin()));
     BOOST_CHECK(std::all_of(out.memo.begin() + memo.size(), out.memo.end(), [](uint8_t b) { return b == 0; }));
+}
+
+// A shielded send marks the notes it spends at once, as z_sendmany does. The
+// fixture wallet does not broadcast, so no mempool notification would mark
+// them, and the next send would choose them again.
+BOOST_AUTO_TEST_CASE(interface_send_marks_spent_notes)
+{
+    if (!LoadSaplingParams()) {
+        BOOST_TEST_MESSAGE("Sapling parameters not found; skipping");
+        return;
+    }
+
+    WalletContext context;
+    context.args = &m_args;
+    context.chain = m_node.chain.get();
+    auto iface = interfaces::MakeWallet(context, wallet);
+
+    // Follow new blocks, for the note and its witness
+    struct Notifications {
+        CWallet& wallet;
+        ~Notifications() { wallet.m_chain_notifications_handler.reset(); }
+    } notifications{*wallet};
+    wallet->m_chain_notifications_handler = m_node.chain->handleNotifications(wallet);
+
+    SaplingSendRecipient to_zaddr;
+    to_zaddr.address = iface->getNewSaplingAddress();
+    to_zaddr.amount = 2 * COIN;
+    const uint256 txid = uint256S(iface->sendSapling(SaplingSendSource{}, {to_zaddr}, 1));
+    const CTransactionRef tx = WITH_LOCK(wallet->cs_wallet, const CWalletTx* wtx = wallet->GetWalletTx(txid); return wtx ? wtx->tx : nullptr);
+    BOOST_REQUIRE(tx);
+    CreateAndProcessBlock({CMutableTransaction{*tx}}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    SyncWithValidationInterfaceQueue();
+
+    const auto notes = ListSpendableSaplingNotes(*wallet, /*minconf=*/1);
+    BOOST_REQUIRE_EQUAL(notes.size(), 1U);
+    BOOST_CHECK_EQUAL(notes[0].value, 2 * COIN);
+
+    SaplingSendSource shielded;
+    shielded.shielded = true;
+    iface->sendSapling(shielded, {ToTransparent(COIN)}, 1);
+    for (const auto& note : ListSpendableSaplingNotes(*wallet, /*minconf=*/0)) {
+        BOOST_CHECK(note.cmu != notes[0].cmu);
+    }
+    BOOST_CHECK_EXCEPTION(iface->sendSapling(shielded, {ToTransparent(COIN / 2)}, 1), std::runtime_error,
+                          [](const std::runtime_error& e) { return HasMessage(e, "Insufficient shielded funds"); });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

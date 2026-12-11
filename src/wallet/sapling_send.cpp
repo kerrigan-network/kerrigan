@@ -8,6 +8,7 @@
 #include <consensus/consensus.h>
 #include <consensus/tx_check.h>
 #include <consensus/validation.h>
+#include <evo/specialtx.h>
 #include <interfaces/chain.h>
 #include <key_io.h>
 #include <logging.h>
@@ -575,6 +576,17 @@ std::string SendSapling(CWallet& wallet, const SaplingSendSource& source,
 
     wallet.CommitTransaction(tx, {}, {});
     reserve_change.KeepDestination();
+
+    // Mark the notes spent now, as z_sendmany does, before InputHold releases
+    // them: the mempool notification that does it otherwise comes later, or
+    // never if the transaction was not accepted, and meanwhile the next send
+    // would choose them again.
+    if (tx->nType == TRANSACTION_SAPLING) {
+        if (const auto payload = GetTxPayload<SaplingTxPayload>(tx->vExtraPayload)) {
+            WalletBatch batch(wallet.GetDatabase());
+            km.ScanSaplingSpends(*tx, *payload, &batch);
+        }
+    }
 
     // Register the internal change address now that the transaction is
     // committed. If this fails, LoadNote recovers it on the next load.
