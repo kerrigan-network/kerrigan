@@ -15,8 +15,10 @@
 #include <test/util/setup_common.h>
 #include <validation.h>
 #include <wallet/context.h>
+#include <wallet/fees.h>
 #include <wallet/sapling_keymanager.h>
 #include <wallet/sapling_send.h>
+#include <wallet/spend.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
 
@@ -273,6 +275,40 @@ BOOST_AUTO_TEST_CASE(plan_subtract_fee_and_fee_convergence)
     BOOST_CHECK_EQUAL(plan.change, 0);
     BOOST_CHECK_EQUAL(plan.fee, fee_with_change);
     BOOST_CHECK_EQUAL(plan.input_total, plan.amounts[0] + plan.amounts[1] + plan.fee);
+}
+
+BOOST_AUTO_TEST_CASE(plan_fee_covers_the_minimum_relay_fee)
+{
+    const int tip = TipHeight();
+    AddNote(external1, 3 * COIN, tip);
+    AddNote(external2, 2 * COIN, tip);
+
+    // A minimum fee rate at which the transaction's size costs more than the
+    // Sapling fee, as enough transparent inputs do at the default rate
+    wallet->m_min_fee = CFeeRate(100000);
+
+    SaplingSendSource shielded;
+    shielded.shielded = true;
+    auto plan = PlanSaplingSend(*wallet, shielded, {To(external2, 4 * COIN)}, 1);
+    BOOST_REQUIRE_EQUAL(plan.notes.size(), 2U);
+    BOOST_CHECK_EQUAL(plan.fee, GetRequiredFee(*wallet, EstimateSaplingTxSize(0, 2, 0, 2)));
+    BOOST_CHECK(plan.fee > CalculateSaplingFee(2, 2));
+    BOOST_CHECK_EQUAL(plan.change, COIN - plan.fee);
+
+    // Transparent inputs: the Sapling fee does not charge them, their size does
+    plan = PlanSaplingSend(*wallet, SaplingSendSource{}, {To(external1, COIN)}, 1);
+    BOOST_REQUIRE_EQUAL(plan.coins.size(), 1U);
+    BOOST_REQUIRE(plan.change > 0);
+    int input_bytes{0};
+    {
+        LOCK(wallet->cs_wallet);
+        const CWalletTx* wtx = wallet->GetWalletTx(plan.coins[0].hash);
+        BOOST_REQUIRE(wtx);
+        input_bytes = CalculateMaximumSignedInputSize(wtx->tx->vout[plan.coins[0].n], wallet.get());
+    }
+    BOOST_REQUIRE(input_bytes > 0);
+    BOOST_CHECK_EQUAL(plan.fee, GetRequiredFee(*wallet, EstimateSaplingTxSize(input_bytes, 0, 1, 1)));
+    BOOST_CHECK(plan.fee > CalculateSaplingFee(0, 2));
 }
 
 BOOST_AUTO_TEST_CASE(plan_transparent_source)

@@ -1150,7 +1150,7 @@ void SendCoinsDialog::updateFeeMinimizedLabel()
 
     if (m_shielded_fee_mode) {
         ui->labelFeeMinimized->setText(shieldedFeeText());
-        ui->labelFeeMinimized->setToolTip(tr("Shielded transactions pay a fixed fee of %1, plus %2 for each shielded input (note spent) and each shielded output (at least two). The fee selection does not apply to them.")
+        ui->labelFeeMinimized->setToolTip(tr("Shielded transactions pay a fixed fee of %1, plus %2 for each shielded input (note spent) and each shielded output (at least two), and no less than the minimum relay fee for their size. The fee selection does not apply to them.")
             .arg(BitcoinUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), SAPLING_BASE_FEE),
                  BitcoinUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), SAPLING_PER_SPEND_FEE)));
         return;

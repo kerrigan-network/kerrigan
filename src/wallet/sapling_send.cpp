@@ -23,6 +23,7 @@
 #include <tinyformat.h>
 #include <util/moneystr.h>
 #include <wallet/coincontrol.h>
+#include <wallet/fees.h>
 #include <wallet/sapling_keymanager.h>
 #include <wallet/spend.h>
 #include <wallet/wallet.h>
@@ -36,7 +37,8 @@
 namespace wallet {
 namespace {
 
-// On-wire sizes, for the transaction size estimate.
+// On-wire sizes, for the transaction size estimate: a P2PKH input with the
+// largest low-S signature, and the largest standard output script (P2PKH).
 constexpr size_t SPEND_DESCRIPTION_SIZE = 384;
 constexpr size_t OUTPUT_DESCRIPTION_SIZE = 948;
 constexpr size_t TRANSPARENT_INPUT_SIZE = 148;
@@ -63,6 +65,8 @@ struct Candidate {
     bool is_change{false};
     COutPoint outpoint;
     uint256 cmu;
+    //! Transparent coins: the size of the signed input.
+    size_t input_bytes{0};
 };
 
 std::vector<ParsedRecipient> ParseRecipients(const std::vector<SaplingSendRecipient>& recipients, CAmount& total)
@@ -102,6 +106,21 @@ std::vector<ParsedRecipient> ParseRecipients(const std::vector<SaplingSendRecipi
 }
 
 } // namespace
+
+size_t EstimateSaplingTxSize(size_t transparent_input_bytes, size_t n_spends, size_t n_transparent_outputs, size_t n_shielded_outputs)
+{
+    return SAPLING_TX_OVERHEAD
+        + transparent_input_bytes
+        + n_transparent_outputs * TRANSPARENT_OUTPUT_SIZE
+        + n_spends * SPEND_DESCRIPTION_SIZE
+        + std::max<size_t>(2, n_shielded_outputs) * OUTPUT_DESCRIPTION_SIZE;
+}
+
+CAmount RequiredSaplingFee(const CWallet& wallet, size_t n_spends, size_t n_shielded_outputs, size_t estimated_size)
+{
+    return std::max<CAmount>(CalculateSaplingFee(n_spends, std::max<size_t>(2, n_shielded_outputs)),
+                             GetRequiredFee(wallet, estimated_size));
+}
 
 std::vector<SaplingSpendableNote> ListSpendableSaplingNotes(const CWallet& wallet, int minconf)
 {
@@ -185,6 +204,7 @@ SaplingSendPlan PlanSaplingSend(CWallet& wallet, const SaplingSendSource& source
             CTxDestination dest;
             if (ExtractDestination(coin.txout.scriptPubKey, dest)) c.address = EncodeDestination(dest);
             c.outpoint = coin.outpoint;
+            c.input_bytes = coin.input_bytes > 0 ? static_cast<size_t>(coin.input_bytes) : TRANSPARENT_INPUT_SIZE;
             candidates.push_back(std::move(c));
         }
         if (!wanted.empty()) {
@@ -203,12 +223,21 @@ SaplingSendPlan PlanSaplingSend(CWallet& wallet, const SaplingSendSource& source
         available += c.value;
     }
 
-    // Sapling fee: per spend and per shielded output (at least 2 outputs,
-    // the builder pads). Transparent inputs and outputs are not charged.
-    auto calc_fee = [&](size_t n_inputs, bool shielded_change) -> CAmount {
+    // The transaction's size with the first n_inputs candidates, for the relay
+    // fee and the size limit
+    std::vector<size_t> input_bytes{0};
+    for (const auto& c : candidates) input_bytes.push_back(input_bytes.back() + c.input_bytes);
+    auto estimate_size = [&](size_t n_inputs, bool has_change) -> size_t {
+        if (source.shielded) {
+            return EstimateSaplingTxSize(0, n_inputs, n_transparent_outputs, n_shielded_outputs + (has_change ? 1 : 0));
+        }
+        return EstimateSaplingTxSize(input_bytes[n_inputs], 0, n_transparent_outputs + (has_change ? 1 : 0), n_shielded_outputs);
+    };
+    auto calc_fee = [&](size_t n_inputs, bool has_change) -> CAmount {
         if (fee) return *fee;
-        const size_t n_outputs = n_shielded_outputs + (shielded_change ? 1 : 0);
-        return CalculateSaplingFee(source.shielded ? n_inputs : 0, std::max<size_t>(2, n_outputs));
+        const size_t n_spends = source.shielded ? n_inputs : 0;
+        const size_t n_outputs = n_shielded_outputs + (source.shielded && has_change ? 1 : 0);
+        return RequiredSaplingFee(wallet, n_spends, n_outputs, estimate_size(n_inputs, has_change));
     };
 
     // Pick inputs until the fee stops growing: the fee depends on the number
@@ -220,7 +249,7 @@ SaplingSendPlan PlanSaplingSend(CWallet& wallet, const SaplingSendSource& source
     // because the fee is bounded by spending every candidate.
     size_t n_inputs{0};
     CAmount selected{0};
-    CAmount tx_fee = calc_fee(source.shielded ? 1 : 0, /*shielded_change=*/false);
+    CAmount tx_fee = calc_fee(source.shielded ? 1 : 0, /*has_change=*/false);
     while (true) {
         const CAmount target = total_send + (n_subtract ? 0 : tx_fee);
         n_inputs = 0;
@@ -240,7 +269,7 @@ SaplingSendPlan PlanSaplingSend(CWallet& wallet, const SaplingSendSource& source
                 pool, FormatMoney(available), FormatMoney(target)));
         }
         const bool has_change = selected > target;
-        const CAmount needed_fee = calc_fee(n_inputs, source.shielded && has_change);
+        const CAmount needed_fee = calc_fee(n_inputs, has_change);
         if (needed_fee <= tx_fee) break;
         tx_fee = needed_fee;
     }
@@ -283,13 +312,7 @@ SaplingSendPlan PlanSaplingSend(CWallet& wallet, const SaplingSendSource& source
         throw std::runtime_error(strprintf("Fee (%s) exceeds the wallet maximum (%s)", FormatMoney(plan.fee), FormatMoney(wallet.m_default_max_tx_fee)));
     }
 
-    const size_t n_spends = source.shielded ? n_inputs : 0;
-    const size_t n_outputs = std::max<size_t>(2, n_shielded_outputs + (source.shielded && plan.change > 0 ? 1 : 0));
-    const size_t estimated_size = SAPLING_TX_OVERHEAD
-        + (source.shielded ? 0 : n_inputs) * TRANSPARENT_INPUT_SIZE
-        + (n_transparent_outputs + (transparent_change ? 1 : 0)) * TRANSPARENT_OUTPUT_SIZE
-        + n_spends * SPEND_DESCRIPTION_SIZE
-        + n_outputs * OUTPUT_DESCRIPTION_SIZE;
+    const size_t estimated_size = estimate_size(n_inputs, source.shielded ? plan.change > 0 : transparent_change);
     if (estimated_size > MAX_SAPLING_TX_EXTRA_PAYLOAD) {
         throw std::runtime_error(strprintf("The transaction would need %d inputs and be too large; send a smaller amount or select fewer inputs", n_inputs));
     }
@@ -529,8 +552,15 @@ std::string SendSapling(CWallet& wallet, const SaplingSendSource& source,
         throw std::runtime_error("Transaction validation failed: " + state.ToString());
     }
     const unsigned int max_size = tx->nType == TRANSACTION_SAPLING ? MAX_SAPLING_TX_EXTRA_PAYLOAD : MAX_STANDARD_TX_SIZE;
-    if (GetSerializeSize(*tx) > max_size) {
+    const size_t tx_size = GetSerializeSize(*tx);
+    if (tx_size > max_size) {
         throw std::runtime_error("Transaction too large");
+    }
+    // The plan's size estimate is an upper bound; a transaction it got wrong
+    // would not be relayed, and CommitTransaction() keeps it all the same.
+    if (plan.fee < GetRequiredFee(wallet, tx_size)) {
+        throw std::runtime_error(strprintf("The fee (%s) is below the minimum relay fee for the transaction's %d bytes (%s)",
+            FormatMoney(plan.fee), tx_size, FormatMoney(GetRequiredFee(wallet, tx_size))));
     }
 
     wallet.CommitTransaction(tx, {}, {});

@@ -77,6 +77,21 @@ struct SaplingSendPlan {
     std::vector<CAmount> amounts;
 };
 
+/**
+ * An upper bound of the size of a Sapling transaction: @p transparent_input_bytes
+ * of signed transparent inputs, and the given spends and outputs (the builder
+ * pads shielded outputs to 2).
+ */
+size_t EstimateSaplingTxSize(size_t transparent_input_bytes, size_t n_spends, size_t n_transparent_outputs, size_t n_shielded_outputs);
+
+/**
+ * The fee a Sapling transaction of @p estimated_size bytes needs to be relayed:
+ * the Sapling fee for its spends and shielded outputs, and at least the
+ * minimum relay fee for its size, which the mempool also requires. The Sapling
+ * fee does not charge transparent inputs, and enough of them need more.
+ */
+CAmount RequiredSaplingFee(const CWallet& wallet, size_t n_spends, size_t n_shielded_outputs, size_t estimated_size);
+
 /** Notes with at least @p minconf confirmations that the wallet holds the spending key for. */
 std::vector<SaplingSpendableNote> ListSpendableSaplingNotes(const CWallet& wallet, int minconf);
 
