@@ -259,6 +259,16 @@ SaplingSendPlan PlanSaplingSend(CWallet& wallet, const SaplingSendSource& source
             selected += c.value;
             n_inputs++;
         }
+        // Inputs, the selected ones or every one there is, that pay the amount
+        // and the fee without a change output but not the fee with one: no
+        // change, and the surplus, less than a change output costs, goes to
+        // the fee. The automatic selection can also settle on inputs that pay
+        // exactly the amount and the fee, which the confirmed send passes back
+        // as selected, and which only fit this way.
+        if (selected < target && !n_subtract && selected >= total_send + calc_fee(n_inputs, /*has_change=*/false)) {
+            tx_fee = selected - total_send;
+            break;
+        }
         if (selected < target) {
             const std::string pool = source.shielded ? "shielded" : "transparent";
             if (explicit_selection) {

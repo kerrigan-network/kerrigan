@@ -277,6 +277,37 @@ BOOST_AUTO_TEST_CASE(plan_subtract_fee_and_fee_convergence)
     BOOST_CHECK_EQUAL(plan.input_total, plan.amounts[0] + plan.amounts[1] + plan.fee);
 }
 
+BOOST_AUTO_TEST_CASE(plan_inputs_that_pay_the_fee_only_without_change)
+{
+    const int tip = TipHeight();
+    const uint256 n1 = AddNote(external1, COIN, tip);
+
+    // Two shielded recipients, so a change output would be a third output,
+    // and amounts that leave more than the fee without change but less than
+    // the fee with it
+    const CAmount surplus = (CalculateSaplingFee(1, 2) + CalculateSaplingFee(1, 3)) / 2;
+    const std::vector<SaplingSendRecipient> recipients{To(external2, COIN / 2), To(external1, COIN / 2 - surplus)};
+
+    // The note selected, and every note there is: no change, the surplus is the fee
+    SaplingSendSource source;
+    source.shielded = true;
+    for (const bool selected : {true, false}) {
+        source.notes.clear();
+        if (selected) source.notes = {n1};
+        const auto plan = PlanSaplingSend(*wallet, source, recipients, 1);
+        BOOST_REQUIRE_EQUAL(plan.notes.size(), 1U);
+        BOOST_CHECK_EQUAL(plan.input_total, COIN);
+        BOOST_CHECK_EQUAL(plan.change, 0);
+        BOOST_CHECK_EQUAL(plan.fee, surplus);
+    }
+
+    // Less than the fee without change
+    source.notes = {n1};
+    const std::vector<SaplingSendRecipient> too_much{To(external2, COIN / 2), To(external1, COIN / 2 - CalculateSaplingFee(1, 2) + 1)};
+    BOOST_CHECK_EXCEPTION(PlanSaplingSend(*wallet, source, too_much, 1), std::runtime_error,
+                          [](const std::runtime_error& e) { return HasMessage(e, "selected shielded inputs"); });
+}
+
 BOOST_AUTO_TEST_CASE(plan_fee_covers_the_minimum_relay_fee)
 {
     const int tip = TipHeight();
