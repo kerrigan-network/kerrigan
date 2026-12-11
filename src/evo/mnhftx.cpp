@@ -326,11 +326,25 @@ std::optional<CMNHFManager::Signals> CMNHFManager::GetFromCache(const CBlockInde
 
 
     const uint256& blockHash = pindex->GetBlockHash();
+    bool unwritten{false};
     {
         LOCK(cs_cache);
         if (mnhfCache.get(blockHash, signals)) {
-            return signals;
+            unwritten = m_unwritten_signals.count(blockHash) > 0;
+            if (!unwritten) return signals;
         }
+    }
+    if (unwritten) {
+        // Computed outside a block transaction, where AddToCache() could not write them: write
+        // them in this one, and again in the next until they are on disk, since this one may be
+        // rolled back (TestBlockValidity, VerifyDB).
+        const auto key{std::make_pair(DB_SIGNALS_v2, blockHash)};
+        if (m_evoDb.GetRawDB().Exists(key)) {
+            WITH_LOCK(cs_cache, m_unwritten_signals.erase(blockHash));
+        } else if (m_evoDb.HasActiveTransaction()) {
+            m_evoDb.Write(key, signals);
+        }
+        return signals;
     }
     {
         LOCK(cs_cache);
@@ -359,13 +373,20 @@ void CMNHFManager::AddToCache(const Signals& signals, const CBlockIndex* const p
 {
     assert(pindex != nullptr);
     const uint256& blockHash = pindex->GetBlockHash();
+    // Signals are recorded from V20 on, and only inside a block transaction on this thread.
+    // GetForBlock() also computes missing ones for RPCs and the miner (getblockchaininfo,
+    // versionbits), where the write would stay pending in EvoDB's current transaction, to fail
+    // the next root commit's assert(curDBTransaction.IsClean()) or be rolled back with the
+    // next TestBlockValidity (see CEvoDB::HasActiveTransaction()). Those are cached, noted, and
+    // written by GetFromCache() when a block's connection meets them.
+    const bool record{DeploymentActiveAt(*pindex, m_chainman.GetConsensus(), Consensus::DEPLOYMENT_V20)};
+    const bool write{record && m_evoDb.HasActiveTransaction()};
     {
         LOCK(cs_cache);
         mnhfCache.insert(blockHash, signals);
+        if (record && !write) m_unwritten_signals.insert(blockHash);
     }
-    if (!DeploymentActiveAt(*pindex, m_chainman.GetConsensus(), Consensus::DEPLOYMENT_V20)) return;
-
-    m_evoDb.Write(std::make_pair(DB_SIGNALS_v2, blockHash), signals);
+    if (write) m_evoDb.Write(std::make_pair(DB_SIGNALS_v2, blockHash), signals);
 }
 
 void CMNHFManager::AddSignal(const CBlockIndex* const pindex, int bit)

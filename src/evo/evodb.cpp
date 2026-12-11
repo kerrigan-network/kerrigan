@@ -45,12 +45,14 @@ void CEvoDB::CommitCurTransaction()
 {
     LOCK(cs);
     curDBTransaction.Commit();
+    active_transaction_thread.reset();
 }
 
 void CEvoDB::RollbackCurTransaction()
 {
     LOCK(cs);
     curDBTransaction.Clear();
+    active_transaction_thread.reset();
 }
 
 bool CEvoDB::CommitRootTransaction()

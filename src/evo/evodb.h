@@ -8,6 +8,10 @@
 #include <dbwrapper.h>
 #include <sync.h>
 #include <uint256.h>
+
+#include <optional>
+#include <thread>
+
 namespace util {
 struct DbWrapperParams;
 } // namespace util
@@ -48,6 +52,10 @@ private:
     RootTransaction rootDBTransaction;
     CurTransaction curDBTransaction;
 
+    //! The thread that opened the block transaction (BeginTransaction) and has not committed
+    //! or rolled it back yet; nullopt while none is open.
+    std::optional<std::thread::id> active_transaction_thread GUARDED_BY(cs);
+
 public:
     CEvoDB() = delete;
     CEvoDB(const CEvoDB&) = delete;
@@ -58,7 +66,25 @@ public:
     std::unique_ptr<CEvoDBScopedCommitter> BeginTransaction() EXCLUSIVE_LOCKS_REQUIRED(!cs)
     {
         LOCK(cs);
+        // Block transactions are opened under cs_main, or during init, but nothing here enforces
+        // it. A transaction opened meanwhile on another thread, or nested in this one, takes
+        // this record, and its Commit/Rollback clears it: HasActiveTransaction() then answers
+        // false on this thread for the rest of this one. An optional write is skipped then, never
+        // let through on a thread without an open transaction.
+        active_transaction_thread = std::this_thread::get_id();
         return std::make_unique<CEvoDBScopedCommitter>(*this);
+    }
+
+    /** Whether this thread holds an open block transaction (BeginTransaction).
+     *  A write made without one stays pending in the current transaction: the next block
+     *  transaction to end takes it along (ConnectTip commits it, TestBlockValidity and VerifyDB
+     *  roll it back), and a root commit before that (FlushStateToDisk, at shutdown say) fails
+     *  its assert(curDBTransaction.IsClean()). Writes that are only an optimization, such as
+     *  credit-pool snapshots, are to be skipped while this is false. */
+    bool HasActiveTransaction() EXCLUSIVE_LOCKS_REQUIRED(!cs)
+    {
+        LOCK(cs);
+        return active_transaction_thread == std::this_thread::get_id();
     }
 
     CurTransaction& GetCurTransaction() EXCLUSIVE_LOCKS_REQUIRED(cs)
