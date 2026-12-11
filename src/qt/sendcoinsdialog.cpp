@@ -546,32 +546,36 @@ void SendCoinsDialog::sendShielded(const QList<SendCoinsRecipient>& recipients, 
         fromAddress = QString::fromStdString(EncodeDestination(bestDest));
     }
 
+    BitcoinUnit unit = model->getOptionsModel()->getDisplayUnit();
     std::vector<interfaces::Wallet::SaplingSendRecipient> shieldedRecipients;
     CAmount totalAmount = 0;
-    QStringList memoLines;
+    QStringList toLines;
     for (const auto& rcp : recipients) {
         const QByteArray memo = rcp.memo.toUtf8();
         shieldedRecipients.push_back({rcp.address.toStdString(), rcp.amount, std::vector<uint8_t>(memo.begin(), memo.end())});
         totalAmount += rcp.amount;
+        toLines.append(tr("%1 to %2").arg(BitcoinUnits::formatWithUnit(unit, rcp.amount), rcp.address));
         if (!rcp.memo.isEmpty()) {
-            memoLines.append(tr("Memo to %1: %2").arg(rcp.address, rcp.memo));
+            toLines.append(tr("Memo: %1").arg(rcp.memo));
         }
     }
 
-    // Confirm with user
-    BitcoinUnit unit = model->getOptionsModel()->getDisplayUnit();
+    // Confirm with user. The source is picked automatically and can be an
+    // address of this wallet, which reads like the destination when it is
+    // the only address shown: name every recipient too.
     QString amountStr = BitcoinUnits::formatWithUnit(unit, totalAmount);
     QString msg = tr("Send %1 via shielded transaction?\n\n"
                      "From: %2\n\n"
+                     "To:\n%3\n\n"
                      "Proof generation may take a moment.")
-                     .arg(amountStr, fromAddress);
-    if (!memoLines.isEmpty()) {
-        msg += "\n\n" + memoLines.join("\n");
-    }
+                     .arg(amountStr, fromAddress, toLines.join("\n"));
 
-    QMessageBox::StandardButton reply = QMessageBox::question(
-        this, tr("Confirm Shielded Send"), msg,
-        QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+    // Plain text: the memo is user input, not to be rendered as rich text
+    QMessageBox confirmBox(QMessageBox::Question, tr("Confirm Shielded Send"), msg,
+                           QMessageBox::Yes | QMessageBox::Cancel, this);
+    confirmBox.setTextFormat(Qt::PlainText);
+    confirmBox.setDefaultButton(QMessageBox::Cancel);
+    const int reply = confirmBox.exec();
 
     if (reply != QMessageBox::Yes) {
         fNewRecipientAllowed = true;
