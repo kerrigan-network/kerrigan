@@ -1822,6 +1822,9 @@ void CWallet::RunSaplingWitnessRebuildBackground(std::shared_ptr<CWallet> pwalle
                 return;
             }
             pwallet->ProcessSaplingBlock(block, h, batch);
+            // blockConnected could not add the transactions spending notes it deferred, whose
+            // nullifiers were not known yet.
+            pwallet->AddSaplingTransactions(block, h, /*rescanning_old_block=*/false);
         }
         pwallet->WalletLogPrintf(
             "Sapling witness rebuild: tail drained, %d blocks applied under held lock\n",
@@ -1922,6 +1925,9 @@ int CWallet::RebuildSaplingWitnessesSynchronous(int fromHeight)
                 return applied;
             }
             ProcessSaplingBlock(block, h, batch);
+            // blockConnected could not add the transactions spending notes it deferred, whose
+            // nullifiers were not known yet.
+            AddSaplingTransactions(block, h, /*rescanning_old_block=*/false);
         }
         WalletLogPrintf("Sapling witness rebuild: tail drained, %d blocks applied under held lock\n",
                         currentTip - snapshotTipHeight);
