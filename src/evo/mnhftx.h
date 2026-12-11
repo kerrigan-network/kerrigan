@@ -17,6 +17,7 @@
 #include <univalue.h>
 
 #include <optional>
+#include <set>
 
 class BlockValidationState;
 class CBlock;
@@ -98,6 +99,8 @@ private:
     Mutex cs_cache;
     // versionBit <-> height
     Uint256LruHashMap<Signals> mnhfCache GUARDED_BY(cs_cache){MNHFCacheSize};
+    //! Blocks whose signals were cached but not written to EvoDB yet (see AddToCache()).
+    std::set<uint256> m_unwritten_signals GUARDED_BY(cs_cache);
 
 public:
     CMNHFManager() = delete;

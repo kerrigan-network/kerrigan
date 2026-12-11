@@ -66,10 +66,11 @@ public:
     std::unique_ptr<CEvoDBScopedCommitter> BeginTransaction() EXCLUSIVE_LOCKS_REQUIRED(!cs)
     {
         LOCK(cs);
-        // Transactions are opened one at a time (under cs_main, or during init) and never
-        // nested. Were one ever nested, the inner Commit/Rollback would clear this record and
-        // HasActiveTransaction() would answer false for the rest of the outer one: an optional
-        // write skipped, never one let through on a thread without an open transaction.
+        // Block transactions are opened under cs_main, or during init, but nothing here enforces
+        // it. A transaction opened meanwhile on another thread, or nested in this one, takes
+        // this record, and its Commit/Rollback clears it: HasActiveTransaction() then answers
+        // false on this thread for the rest of this one. An optional write is skipped then, never
+        // let through on a thread without an open transaction.
         active_transaction_thread = std::this_thread::get_id();
         return std::make_unique<CEvoDBScopedCommitter>(*this);
     }

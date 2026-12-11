@@ -6,6 +6,7 @@
 #include <evo/chainhelper.h>
 #include <evo/creditpool.h>
 #include <evo/evodb.h>
+#include <evo/mnhftx.h>
 #include <hash.h>
 #include <node/context.h>
 #include <sync.h>
@@ -170,6 +171,37 @@ BOOST_FIXTURE_TEST_CASE(lookup_beside_another_threads_transaction_writes_nothing
     BOOST_REQUIRE(pool.has_value());
     BOOST_REQUIRE(CurTransactionClean());
     BOOST_CHECK(!SnapshotOnDisk(*tip).has_value());
+}
+
+// EHF signal records (DB_SIGNALS_v2 in evo/mnhftx.cpp) were written the same way: when EvoDB
+// lacks one, after an unclean stop say, the versionbits lookups of getblockchaininfo and the
+// miner compute it outside any block transaction. A block old enough to have left the
+// manager's cache, with its record gone from disk, stands for that. The cache keeps the 1000
+// blocks used last once it holds more than 2000.
+BOOST_FIXTURE_TEST_CASE(ehf_signals_computed_outside_a_block_transaction_are_written_later, CreditPoolSetup)
+{
+    MineTo(440);
+    const CBlockIndex* block{Tip()};
+    MineTo(440 + 2000);
+    CMNHFManager& ehf{*Assert(ChainHelper().ehf_manager)};
+    const std::pair<std::string, uint256> key{"mnhf_s2", block->GetBlockHash()};
+    m_node.chainman->ActiveChainstate().ForceFlushStateToDisk();
+    BOOST_REQUIRE(EvoDb().GetRawDB().Exists(key));
+    BOOST_REQUIRE(EvoDb().GetRawDB().Erase(key, /*fSync=*/true));
+
+    const auto signals{ehf.GetSignalsStage(block)};
+    BOOST_CHECK(CurTransactionClean());
+    m_node.chainman->ActiveChainstate().ForceFlushStateToDisk();
+    BOOST_CHECK(!EvoDb().GetRawDB().Exists(key));
+
+    // A block transaction that finds them in the cache writes them.
+    {
+        auto tx{EvoDb().BeginTransaction()};
+        BOOST_CHECK(ehf.GetSignalsStage(block) == signals);
+        tx->Commit();
+    }
+    m_node.chainman->ActiveChainstate().ForceFlushStateToDisk();
+    BOOST_CHECK(EvoDb().GetRawDB().Exists(key));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
