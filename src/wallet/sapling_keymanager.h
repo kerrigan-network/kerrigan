@@ -46,6 +46,9 @@ private:
     /** The ZIP 316 internal IVKs of every tracked key, derived from viewing keys (works while locked). */
     std::set<sapling::SaplingIncomingViewingKey> InternalIvks() const EXCLUSIVE_LOCKS_REQUIRED(cs);
 
+    /** InternalIvks(), derived once and kept until a key is added. */
+    mutable std::optional<std::set<sapling::SaplingIncomingViewingKey>> m_internal_ivks GUARDED_BY(cs);
+
     /** Map from payment address -> IVK (reverse lookup) */
     std::map<sapling::SaplingPaymentAddress, sapling::SaplingIncomingViewingKey> mapAddressToIvk GUARDED_BY(cs);
 
@@ -81,6 +84,9 @@ private:
      * nullifier) is not yet known (e.g. mempool output).
      */
     std::map<uint256, SaplingNoteData> mapSaplingNotes GUARDED_BY(cs);
+
+    /** The keys of mapSaplingNotes, by the transaction that created each note. */
+    std::map<uint256, std::set<uint256>> m_note_keys_by_txid GUARDED_BY(cs);
 
     /** Notes currently reserved by an in-flight z_sendmany. */
     std::set<uint256> m_reservedNotes GUARDED_BY(cs);

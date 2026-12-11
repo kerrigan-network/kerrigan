@@ -61,6 +61,7 @@ bool SaplingKeyManager::AddFvkInternal(const sapling::SaplingFullViewingKey& fvk
     // Store FVK and DK keyed by IVK
     mapIvkToFvk[ivk] = fvk;
     mapIvkToDk[ivk] = dk;
+    m_internal_ivks.reset();
 
     // Derive the FVK as a contiguous 96-byte array for the Rust FFI
     std::array<uint8_t, 96> fvk_bytes;
@@ -587,6 +588,7 @@ bool SaplingKeyManager::LoadViewingKey(const sapling::SaplingIncomingViewingKey&
     LOCK(cs);
     mapIvkToFvk[ivk] = fvk;
     mapIvkToDk[ivk] = dk;
+    m_internal_ivks.reset();
     // Ensure the IVK appears in the address map so GetAllIvks() includes it
     mapIvkToAddresses.emplace(ivk, std::set<sapling::SaplingPaymentAddress>{});
     return true;
@@ -722,6 +724,7 @@ void SaplingKeyManager::LoadNote(const uint256& cmu, const SaplingNoteData& nd)
     }
     LOCK(cs);
     mapSaplingNotes[cmu] = nd;
+    m_note_keys_by_txid[nd.txid].insert(cmu);
 
     // Self-heal wallets whose diversified change addresses were never
     // registered in mapAddressToIvk (historical z_sendmany builds before
@@ -1016,6 +1019,7 @@ void SaplingKeyManager::ScanSaplingOutputs(const CTransaction& tx,
                 CAmount noteValue = nd.value;
                 LOCK(cs);
                 if (mapSaplingNotes.count(noteKey) == 0) {
+                    m_note_keys_by_txid[nd.txid].insert(noteKey);
                     mapSaplingNotes[noteKey] = std::move(nd);
                     if (batch) batch->WriteSaplingNote(noteKey, mapSaplingNotes[noteKey]);
                     LogPrint(BCLog::SAPLING, "SaplingKeyManager: received note txid=%s outIdx=%d value=%lld sat\n",
@@ -1280,7 +1284,8 @@ std::vector<SaplingNoteData> SaplingKeyManager::GetUnspentNotes() const
 std::set<sapling::SaplingIncomingViewingKey> SaplingKeyManager::InternalIvks() const
 {
     AssertLockHeld(cs);
-    std::set<sapling::SaplingIncomingViewingKey> result;
+    if (m_internal_ivks) return *m_internal_ivks;
+    std::set<sapling::SaplingIncomingViewingKey>& result{m_internal_ivks.emplace()};
     for (const auto& [ivk, fvk] : mapIvkToFvk) {
         auto dkIt = mapIvkToDk.find(ivk);
         if (dkIt == mapIvkToDk.end()) continue;
@@ -1407,6 +1412,10 @@ void SaplingKeyManager::ZapNotesByTxid(const std::set<uint256>& txids, WalletBat
             LogPrint(BCLog::SAPLING, "SaplingKeyManager::ZapNotesByTxid: erasing note %s (txid %s)\n",
                       it->first.ToString(), it->second.txid.ToString());
             if (batch) batch->EraseSaplingNote(it->first);  // Persist to DB
+            if (auto keys = m_note_keys_by_txid.find(it->second.txid); keys != m_note_keys_by_txid.end()) {
+                keys->second.erase(it->first);
+                if (keys->second.empty()) m_note_keys_by_txid.erase(keys);
+            }
             it = mapSaplingNotes.erase(it);
         } else {
             // Also clear spend state if the spending tx was zapped
@@ -1682,9 +1691,13 @@ std::vector<SaplingNoteData> SaplingKeyManager::GetReceivedNotes(const uint256& 
 {
     std::vector<SaplingNoteData> result;
     LOCK(cs);
+    const auto keys = m_note_keys_by_txid.find(txid);
+    if (keys == m_note_keys_by_txid.end()) return result;
     const auto internalIvks = InternalIvks();
-    for (const auto& [key, nd] : mapSaplingNotes) {
-        if (nd.txid == txid && internalIvks.count(nd.ivk) == 0) result.push_back(nd);
+    for (const uint256& key : keys->second) {
+        const auto it = mapSaplingNotes.find(key);
+        // LoadNote() replaces a note by its key, which leaves the key under the old txid too
+        if (it != mapSaplingNotes.end() && it->second.txid == txid && internalIvks.count(it->second.ivk) == 0) result.push_back(it->second);
     }
     std::sort(result.begin(), result.end(), [](const SaplingNoteData& a, const SaplingNoteData& b) { return a.outputIndex < b.outputIndex; });
     return result;
