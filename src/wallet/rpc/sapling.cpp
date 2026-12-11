@@ -30,8 +30,10 @@
 #include <util/moneystr.h>
 #include <util/strencodings.h>
 #include <wallet/coincontrol.h>
+#include <wallet/fees.h>
 #include <wallet/rpc/util.h>
 #include <wallet/sapling_keymanager.h>
+#include <wallet/sapling_send.h>
 #include <wallet/spend.h>
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h>
@@ -331,7 +333,7 @@ RPCHelpMan z_sendmany()
                 },
             },
             {"minconf", RPCArg::Type::NUM, RPCArg::Default{1}, "Minimum confirmations for UTXOs/notes to use."},
-            {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Fee in KRGN. Default: base (0.0001) + 0.00005 per spend + 0.00005 per output."},
+            {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Fee in KRGN. Default: base (0.0001) + 0.00005 per spend + 0.00005 per output, and at least the minimum relay fee for the transaction's size."},
         },
         RPCResult{
             RPCResult::Type::STR_HEX, "txid", "The transaction id of the sent transaction"
@@ -709,8 +711,21 @@ RPCHelpMan z_sendmany()
 
                 // sk cleansed by sk_guard destructor
             } else {
+                // The Sapling fee does not charge transparent inputs; with
+                // enough of them the transaction needs more than it to be
+                // relayed. The fee grows with each coin selected below.
+                size_t nTransparentOutputs = 0;
+                for (const auto& r : recipients) {
+                    if (!r.isShielded) nTransparentOutputs++;
+                }
+                size_t inputBytes = 0;
+                auto transparentFee = [&](size_t input_bytes) {
+                    // With a change output: an upper bound
+                    return RequiredSaplingFee(*pwallet, /*n_spends=*/0, nShieldedOutputs,
+                                              EstimateSaplingTxSize(input_bytes, 0, nTransparentOutputs + 1, nShieldedOutputs));
+                };
                 if (request.params[3].isNull()) {
-                    fee = CalculateSaplingFee(0, std::max(size_t{2}, nShieldedOutputs));
+                    fee = transparentFee(inputBytes);
                 }
 
                 CCoinControl coin_control;
@@ -761,6 +776,8 @@ RPCHelpMan z_sendmany()
                     pwallet->LockCoin(coin.outpoint);
                     lockedCoins.push_back(coin.outpoint);
                     transparentTotal += coin.txout.nValue;
+                    inputBytes += coin.input_bytes > 0 ? static_cast<size_t>(coin.input_bytes) : 148; // a signed P2PKH input
+                    if (request.params[3].isNull()) fee = std::max(fee, transparentFee(inputBytes));
                 }
 
                 if (transparentTotal < totalSend + fee) {
@@ -892,7 +909,16 @@ RPCHelpMan z_sendmany()
                 tx = MakeTransactionRef(std::move(mtxSign));
             }
 
-            // 3. Fee sanity -- guard against accidental mega-fees
+            // 3. Fee sanity -- guard against accidental mega-fees, and an
+            //    automatic fee the mempool would refuse: CommitTransaction()
+            //    would keep the transaction, which no peer then accepts.
+            if (request.params[3].isNull() && fee < GetRequiredFee(*pwallet, GetSerializeSize(*tx))) {
+                if (!selectedCmus.empty()) km.UnreserveNotes(selectedCmus);
+                unlockCoins();
+                throw JSONRPCError(RPC_WALLET_ERROR,
+                    strprintf("Fee %s is below the minimum relay fee for this transaction's %u bytes (%s)",
+                              FormatMoney(fee), GetSerializeSize(*tx), FormatMoney(GetRequiredFee(*pwallet, GetSerializeSize(*tx)))));
+            }
             if (fee > pwallet->m_default_max_tx_fee) {
                 if (!selectedCmus.empty()) km.UnreserveNotes(selectedCmus);
                 unlockCoins();

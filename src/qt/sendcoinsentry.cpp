@@ -34,7 +34,7 @@ SendCoinsEntry::SendCoinsEntry(QWidget* parent) :
     setButtonIcons();
 
     // normal kerrigan address field
-    GUIUtil::setupAddressWidget(ui->payTo, this, true);
+    GUIUtil::setupAddressWidget(ui->payTo, this, /*fAllowURI=*/true, /*fAllowSapling=*/true);
 
     GUIUtil::setFont({ui->payToLabel,
                      ui->labellLabel,
@@ -86,6 +86,7 @@ void SendCoinsEntry::on_payTo_textChanged(const QString &address)
         updateLabel(address);
         updateMemoVisibility(address);
     }
+    Q_EMIT payToChanged();
 }
 
 void SendCoinsEntry::updateMemoVisibility(const QString &address)
