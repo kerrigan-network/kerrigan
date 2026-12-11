@@ -591,6 +591,18 @@ public:
      */
     std::set<CBlockIndex*, node::CBlockIndexWorkComparator> setBlockIndexCandidates;
 
+    /** Add pindex to setBlockIndexCandidates, noting it in m_offtip_candidates unless it is on top
+     *  of the tip (see UpdateChainSealWork()). */
+    void AddBlockIndexCandidate(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** Add every block to setBlockIndexCandidates that could be one: valid, with its data and
+     *  its ancestors', and sorting at least as high as the tip. Walks the whole block index. */
+    void AddMissingBlockIndexCandidates() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** Every entry of setBlockIndexCandidates that is not on top of the tip, and possibly some
+     *  that are, or that are no longer in the set. */
+    std::set<CBlockIndex*> m_offtip_candidates GUARDED_BY(cs_main);
+
     CChainstateHelper& ChainHelper()
     {
         assert(m_chain_helper);
@@ -721,6 +733,15 @@ public:
     // Block (dis)connection on a given view:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view, bool fVerifyOnly = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false, bool fVerifyOnly = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** Record pindex's seal weight, set by ConnectBlock, in the seal-weighted work: from here on
+     *  pindex->nChainSealWork, its parent's plus GetBlockSealProof(*pindex), is its value, and the
+     *  blocks on top of it whose weight is not known count from it. Entries of
+     *  setBlockIndexCandidates that could change places are taken out and put back around the
+     *  change, which needs pindex to be the tip's child, as in ConnectTip, or a block of the
+     *  active chain, as in VerifyDB. With fJustCheck, pindex is TestBlockValidity's stack copy,
+     *  and only its own value is set. */
+    void UpdateChainSealWork(CBlockIndex* pindex, bool fJustCheck = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Deterministic taint-root freeze: ensure g_taint_set is computed and valid
      *  for enforcing a block at @p enforce_height (>= nFreezeActivationHeight) on

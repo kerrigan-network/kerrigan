@@ -1980,7 +1980,7 @@ void CChainState::CheckForkWarningConditions()
         return;
     }
 
-    if (m_chainman.m_best_invalid && m_chainman.m_best_invalid->nChainSealWork > m_chain.Tip()->nChainSealWork + (GetBlockProof(*m_chain.Tip()) * 6)) {
+    if (m_chainman.m_best_invalid && GetChainSealWork(*m_chainman.m_best_invalid) > GetChainSealWork(*m_chain.Tip()) + (GetBlockProof(*m_chain.Tip()) * 6)) {
         LogPrintf("%s: Warning: Found invalid chain which has higher work (at least ~6 blocks worth of work) than our best chain.\nChain state database corruption likely.\n", __func__);
         SetfLargeWorkInvalidChainFound(true);
     } else {
@@ -1995,7 +1995,7 @@ void CChainState::InvalidChainFound(CBlockIndex* pindexNew)
 
     ::g_stats_client->inc("warnings.InvalidChainFound", 1.0f);
 
-    if (!m_chainman.m_best_invalid || pindexNew->nChainSealWork > m_chainman.m_best_invalid->nChainSealWork) {
+    if (!m_chainman.m_best_invalid || GetChainSealWork(*pindexNew) > GetChainSealWork(*m_chainman.m_best_invalid)) {
         m_chainman.m_best_invalid = pindexNew;
     }
     if (m_chainman.m_best_header != nullptr && m_chainman.m_best_header->GetAncestor(pindexNew->nHeight) == pindexNew) {
@@ -2953,6 +2953,174 @@ bool CChainState::EnsureTaintSetComputed(int enforce_height)
     return true;
 }
 
+void CChainState::AddBlockIndexCandidate(CBlockIndex* pindex)
+{
+    AssertLockHeld(cs_main);
+    setBlockIndexCandidates.insert(pindex);
+    const CBlockIndex* tip{m_chain.Tip()};
+    if (tip == nullptr || pindex->GetAncestor(tip->nHeight) != tip) {
+        m_offtip_candidates.insert(pindex);
+    }
+}
+
+void CChainState::AddMissingBlockIndexCandidates()
+{
+    AssertLockHeld(cs_main);
+    const CBlockIndex* tip{m_chain.Tip()};
+    if (tip == nullptr) return;
+    for (auto& [_, block_index] : m_blockman.m_block_index) {
+        if (block_index.IsValid(BLOCK_VALID_TRANSACTIONS) && !(block_index.nStatus & BLOCK_CONFLICT_CHAINLOCK) && block_index.HaveTxsDownloaded() && !setBlockIndexCandidates.value_comp()(&block_index, tip)) {
+            AddBlockIndexCandidate(&block_index);
+        }
+    }
+}
+
+void CChainState::UpdateChainSealWork(CBlockIndex* pindex, bool fJustCheck)
+{
+    AssertLockHeld(cs_main);
+    CBlockIndex* const parent{pindex->pprev};
+    const arith_uint256 new_work{(parent ? GetChainSealWork(*parent) : arith_uint256{0}) + GetBlockSealProof(*pindex)};
+    if (fJustCheck) {
+        // TestBlockValidity's indexDummy: in no set, and nothing is indexed on top of it.
+        pindex->nChainSealWork = new_work;
+        return;
+    }
+    if (parent && parent->m_seal_work_base) {
+        // Every block ConnectBlock has run on has a known weight, and so has its parent: only a
+        // tip set without it (a UTXO snapshot's base) gets here. Its unknown blocks have the
+        // neutral weight; record that, from the lowest up.
+        std::vector<CBlockIndex*> unknown;
+        for (CBlockIndex* block{parent}; block && block->m_seal_work_base; block = block->pprev) {
+            unknown.push_back(block);
+        }
+        for (auto it = unknown.rbegin(); it != unknown.rend(); ++it) UpdateChainSealWork(*it);
+    }
+    const arith_uint256 old_work{GetChainSealWork(*pindex)};
+    const std::shared_ptr<SealWorkBase> base{pindex->m_seal_work_base};
+
+    // A header is indexed long before ConnectBlock gives it its seal weight during a sync, and so
+    // are the headers on top of it. Each of those must move with pindex: left behind, the child of
+    // a block that gained weight sorts below it, never becomes a candidate, peers that have it
+    // look behind us, and the chain stops at that block. The blocks on top of pindex whose weight
+    // is not known yet count from its base, which is pindex's parent: point it at pindex, and they
+    // all move at once. The blocks on top of a sibling that share the base go to a base of their
+    // own, still on the parent.
+    std::vector<CBlockIndex*> siblings;
+    if (parent) {
+        const auto children{m_blockman.m_prev_block_index.equal_range(parent->GetBlockHash())};
+        for (auto it = children.first; it != children.second; ++it) {
+            if (it->second != pindex) siblings.push_back(it->second);
+        }
+    }
+
+    // Once pindex is the tip, the candidates on top of its siblings are not on top of the tip.
+    std::vector<CBlockIndex*> fork_candidates;
+    for (CBlockIndex* sibling : siblings) {
+        std::vector<CBlockIndex*> walk{sibling};
+        while (!walk.empty()) {
+            CBlockIndex* block{walk.back()};
+            walk.pop_back();
+            if (!block->HaveTxsDownloaded()) continue; // a candidate has all its data down to genesis
+            if (setBlockIndexCandidates.count(block)) fork_candidates.push_back(block);
+            const auto children{m_blockman.m_prev_block_index.equal_range(block->GetBlockHash())};
+            for (auto it = children.first; it != children.second; ++it) walk.push_back(it->second);
+        }
+    }
+    m_offtip_candidates.insert(fork_candidates.begin(), fork_candidates.end());
+    if (!base && new_work == old_work) return;
+
+    // Everything on top of pindex moves by the same amount, and keeps its order, and so do
+    // pindex's ancestors, which stay below it. The other candidates, the ones on top of a sibling
+    // and the ones m_offtip_candidates notes, keep their value and could change places with the
+    // ones that move: take those out of setBlockIndexCandidates, and put them back after.
+    // The ones on top of pindex are on top of the tip, its parent, and need no note any more.
+    // With a UTXO snapshot, the other chainstate's candidates are blocks of the same index, with
+    // no notes for this one to go by: take them all out and put them back. Only unit tests get
+    // there (no network has snapshot data), and slowly: the background chainstate weighs blocks
+    // the snapshot chainstate recorded as neutral, and each change walks the known blocks above.
+    std::vector<CBlockIndex*> kept;
+    std::vector<std::pair<CChainState*, std::vector<CBlockIndex*>>> other_candidates;
+    if (new_work != old_work) {
+        const bool parent_is_tip{parent != nullptr && parent == m_chain.Tip()};
+        for (auto it = m_offtip_candidates.begin(); it != m_offtip_candidates.end();) {
+            if (!setBlockIndexCandidates.count(*it) || (parent_is_tip && (*it)->GetAncestor(pindex->nHeight) == pindex)) {
+                it = m_offtip_candidates.erase(it);
+            } else {
+                kept.push_back(*it);
+                ++it;
+            }
+        }
+        for (CBlockIndex* candidate : kept) setBlockIndexCandidates.erase(candidate);
+        for (CChainState* chainstate : m_chainman.GetAll()) {
+            if (chainstate == this) continue;
+            auto& candidates{chainstate->setBlockIndexCandidates};
+            other_candidates.emplace_back(chainstate, std::vector<CBlockIndex*>(candidates.begin(), candidates.end()));
+            candidates.clear();
+        }
+    }
+
+    if (base) {
+        assert(base->anchor == parent);
+        for (CBlockIndex* sibling : siblings) {
+            if (sibling->m_seal_work_base != base) continue;
+            const auto sibling_base{std::make_shared<SealWorkBase>(SealWorkBase{parent})};
+            std::vector<CBlockIndex*> walk{sibling};
+            while (!walk.empty()) {
+                CBlockIndex* block{walk.back()};
+                walk.pop_back();
+                block->m_seal_work_base = sibling_base;
+                const auto children{m_blockman.m_prev_block_index.equal_range(block->GetBlockHash())};
+                for (auto it = children.first; it != children.second; ++it) walk.push_back(it->second);
+            }
+        }
+        pindex->nChainSealWork = new_work;
+        pindex->m_seal_work_base.reset();
+        base->anchor = pindex;
+    } else {
+        // ConnectBlock ran on pindex before, and now weighs it differently: the blocks on top of
+        // it whose weight is known move with it, and the others follow from their anchors.
+        const bool gained{new_work > old_work};
+        const arith_uint256 delta{gained ? new_work - old_work : old_work - new_work};
+        std::vector<CBlockIndex*> walk{pindex};
+        while (!walk.empty()) {
+            CBlockIndex* block{walk.back()};
+            walk.pop_back();
+            if (gained) {
+                block->nChainSealWork += delta;
+            } else {
+                block->nChainSealWork -= delta;
+            }
+            const auto children{m_blockman.m_prev_block_index.equal_range(block->GetBlockHash())};
+            for (auto it = children.first; it != children.second; ++it) {
+                if (!it->second->m_seal_work_base) walk.push_back(it->second);
+            }
+        }
+    }
+
+    for (CBlockIndex* candidate : kept) setBlockIndexCandidates.insert(candidate);
+    for (auto& [chainstate, candidates] : other_candidates) {
+        chainstate->setBlockIndexCandidates.insert(candidates.begin(), candidates.end());
+    }
+
+    // m_best_header is compared only as headers are indexed. The headers on top of pindex gained:
+    // if the best header is not among them, one of them may sort above it now. (Were it among
+    // them and they lost, a header elsewhere could sort above it instead; finding that one takes
+    // a walk of the whole index, and the best header is a hint, as InvalidChainFound() leaves
+    // it: it waits for the next header.)
+    CBlockIndex*& best_header{m_chainman.m_best_header};
+    if (new_work > old_work && best_header && best_header->GetAncestor(pindex->nHeight) != pindex) {
+        std::vector<CBlockIndex*> walk{pindex};
+        while (!walk.empty()) {
+            CBlockIndex* block{walk.back()};
+            walk.pop_back();
+            if (!block->IsValid(BLOCK_VALID_TREE)) continue;
+            if (CBlockIndexWorkComparator()(best_header, block)) best_header = block;
+            const auto children{m_blockman.m_prev_block_index.equal_range(block->GetBlockHash())};
+            for (auto it = children.first; it != children.second; ++it) walk.push_back(it->second);
+        }
+    }
+}
+
 /** Apply the effects of this block (with given index) on the UTXO set represented by coins.
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
@@ -3206,10 +3374,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         // state (g_hmp_commitments, g_hmp_privilege) which can differ between nodes after
         // crashes, IBD ordering, or VerifyDB runs.
         if (fVerifyOnly) {
-            arith_uint256 blockProof = GetBlockProof(*pindex);
-            uint64_t clampedWeight = std::min(pindex->nSealWeight, uint64_t{20000});
-            arith_uint256 weightedProof = blockProof * arith_uint256(clampedWeight) / arith_uint256(10000);
-            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + weightedProof;
+            UpdateChainSealWork(pindex, fJustCheck);
             LogPrint(BCLog::NET, "HMP: VerifyOnly at height %d, using persisted nSealWeight=%u\n",
                      pindex->nHeight, pindex->nSealWeight);
         } else {
@@ -3242,8 +3407,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         if (nHMPStage == 1) {
             // Stage 1: neutral seal weight, pure PoW chain selection
             pindex->nSealWeight = 10000;
-            arith_uint256 blockProof = GetBlockProof(*pindex);
-            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + blockProof;
+            UpdateChainSealWork(pindex, fJustCheck);
             LogPrint(BCLog::NET, "HMP: Stage 1 (pure PoW) at height %d\n", pindex->nHeight);
         } else if (!block.vtx.empty() && block.vtx[0]->nVersion == 3 && block.vtx[0]->nType == TRANSACTION_COINBASE) {
             auto cbTxOpt = GetTxPayload<CCbTx>(*block.vtx[0]);
@@ -3321,8 +3485,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 // Stage 2 (commitments only): neutral seal weight, no sealing yet
                 if (nHMPStage == 2) {
                     pindex->nSealWeight = 10000;
-                    arith_uint256 blockProof = GetBlockProof(*pindex);
-                    pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + blockProof;
+                    UpdateChainSealWork(pindex, fJustCheck);
                     LogPrint(BCLog::NET, "HMP: Stage 2 (commitments open) at height %d\n", pindex->nHeight);
                 }
 
@@ -3555,19 +3718,14 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                         } // pre-rearm ladder (byte-identical to v1.3.1)
                     }
 
-                    // Remove from candidates before mutating sort key to avoid std::set UB.
-                    // Skip during fJustCheck (TestBlockValidity) -- pindex is a stack-local
-                    // indexDummy that must not be inserted into the global set.
-                    if (!fJustCheck) {
-                        setBlockIndexCandidates.erase(pindex);
-                    }
+                    // Compute cumulative seal-weighted work, here and on the blocks on top of
+                    // this one.
+                    UpdateChainSealWork(pindex, fJustCheck);
 
-                    // Compute cumulative seal-weighted work
-                    arith_uint256 blockProof = GetBlockProof(*pindex);
-                    uint64_t clampedWeight = std::min(pindex->nSealWeight, uint64_t{20000});
-                    arith_uint256 weightedProof = blockProof * arith_uint256(clampedWeight) / arith_uint256(10000);
-                    pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + weightedProof;
-
+                    // This block becomes the tip, which must be a candidate even if its data
+                    // arrived while it sorted below the tip of the time. Skip during fJustCheck
+                    // (TestBlockValidity) -- pindex is a stack-local indexDummy that must not
+                    // be inserted into the global set.
                     if (!fJustCheck) {
                         setBlockIndexCandidates.insert(pindex);
                     }
@@ -3634,6 +3792,11 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                     LogPrint(BCLog::NET, "HMP: Stage %d at height %d (seal weight=%u)\n",
                              nHMPStage, pindex->nHeight, pindex->nSealWeight);
                 }
+            } else {
+                // A coinbase older than HMP_SEAL: cbtx.cpp requires HMP_SEAL only once V20 is
+                // active too, and a regtest -dip3params can leave V20 behind HMP. No seal data:
+                // the block keeps the weight it was indexed with, recorded as known all the same.
+                UpdateChainSealWork(pindex, fJustCheck);
             }
         } else {
             // HMP deployed + spork active, but coinbase is not HMP format.
@@ -3646,10 +3809,13 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 // empty key + no signers, leave privMinerIdentity/privSigners default
             }
             pindex->nSealWeight = 10000; // neutral, no seal data
-            arith_uint256 blockProof = GetBlockProof(*pindex);
-            pindex->nChainSealWork = (pindex->pprev ? pindex->pprev->nChainSealWork : arith_uint256(0)) + blockProof;
+            UpdateChainSealWork(pindex, fJustCheck);
         }
         } // else (!fVerifyOnly)
+    } else {
+        // Before HMP every block has the neutral weight; record it as known all the same, so
+        // that the blocks on top count from here.
+        UpdateChainSealWork(pindex, fJustCheck);
     }
 
     int64_t nTime2_index = 0;
@@ -4708,7 +4874,7 @@ CBlockIndex* CChainState::FindMostWorkChain()
             bool fMissingData = !(pindexTest->nStatus & BLOCK_HAVE_DATA);
             if (fFailedChain || fMissingData || fConflictingChain) {
                 // Candidate chain is not usable (either invalid or conflicting or missing data)
-                if (fFailedChain && (m_chainman.m_best_invalid == nullptr || pindexNew->nChainSealWork > m_chainman.m_best_invalid->nChainSealWork)) {
+                if (fFailedChain && (m_chainman.m_best_invalid == nullptr || GetChainSealWork(*pindexNew) > GetChainSealWork(*m_chainman.m_best_invalid))) {
                     m_chainman.m_best_invalid = pindexNew;
                 }
                 CBlockIndex *pindexFailed = pindexNew;
@@ -4746,6 +4912,7 @@ void CChainState::PruneBlockIndexCandidates() {
     // reorganization to a better block fails.
     std::set<CBlockIndex*, CBlockIndexWorkComparator>::iterator it = setBlockIndexCandidates.begin();
     while (it != setBlockIndexCandidates.end() && setBlockIndexCandidates.value_comp()(*it, m_chain.Tip())) {
+        m_offtip_candidates.erase(*it);
         setBlockIndexCandidates.erase(it++);
     }
     // Either the current tip or a successor of it we're working towards is left in setBlockIndexCandidates.
@@ -4826,7 +4993,7 @@ bool CChainState::ActivateBestChainStep(BlockValidationState& state, CBlockIndex
                 }
             } else {
                 PruneBlockIndexCandidates();
-                if (!pindexOldTip || m_chain.Tip()->nChainSealWork > pindexOldTip->nChainSealWork) {
+                if (!pindexOldTip || GetChainSealWork(*m_chain.Tip()) > GetChainSealWork(*pindexOldTip)) {
                     // We're in a better position than we were. Return temporarily to release the lock.
                     fContinue = false;
                     break;
@@ -4836,6 +5003,15 @@ bool CChainState::ActivateBestChainStep(BlockValidationState& state, CBlockIndex
     }
 
     if (fBlocksDisconnected) {
+        // A block that had its data while it sorted below the tip is not a candidate, and a
+        // reorganisation can take the tip below it: the chain this step switched to sorted above
+        // the old one by the neutral weight of blocks ConnectBlock had not run on, but they can
+        // come out unsealed or penalized, and blocks connected again move the blocks on top of
+        // them. Make those blocks candidates again, as a restart would; like the old tip, which
+        // still is one, they are switched to by the next ActivateBestChain(). Without a
+        // disconnection the tip only rises, and the blocks that move are on top of the old one,
+        // candidates already.
+        if (this == &m_chainman.ActiveChainstate()) AddMissingBlockIndexCandidates();
         // If any blocks were disconnected, disconnectpool may be non empty.  Add
         // any disconnected transactions back to the mempool.
         MaybeUpdateMempoolForReorg(disconnectpool, true);
@@ -5000,15 +5176,15 @@ bool CChainState::PreciousBlock(BlockValidationState& state, CBlockIndex* pindex
     AssertLockNotHeld(::cs_main);
     {
         LOCK(cs_main);
-        if (pindex->nChainSealWork < m_chain.Tip()->nChainSealWork) {
+        if (GetChainSealWork(*pindex) < GetChainSealWork(*m_chain.Tip())) {
             // Nothing to do, this block is not at the tip.
             return true;
         }
-        if (m_chain.Tip()->nChainSealWork > nLastPreciousChainwork) {
+        if (GetChainSealWork(*m_chain.Tip()) > nLastPreciousChainwork) {
             // The chain has been extended since the last call, reset the counter.
             nBlockReverseSequenceId = -1;
         }
-        nLastPreciousChainwork = m_chain.Tip()->nChainSealWork;
+        nLastPreciousChainwork = GetChainSealWork(*m_chain.Tip());
         setBlockIndexCandidates.erase(pindex);
         pindex->nSequenceId = nBlockReverseSequenceId;
         if (nBlockReverseSequenceId > std::numeric_limits<int32_t>::min()) {
@@ -5017,7 +5193,7 @@ bool CChainState::PreciousBlock(BlockValidationState& state, CBlockIndex* pindex
             nBlockReverseSequenceId--;
         }
         if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && !(pindex->nStatus & BLOCK_CONFLICT_CHAINLOCK) && pindex->HaveTxsDownloaded()) {
-            setBlockIndexCandidates.insert(pindex);
+            AddBlockIndexCandidate(pindex);
             PruneBlockIndexCandidates();
         }
     }
@@ -5064,7 +5240,7 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
                     !CBlockIndexWorkComparator()(candidate, pindex->pprev) &&
                     candidate->IsValid(BLOCK_VALID_TRANSACTIONS) &&
                     candidate->HaveTxsDownloaded()) {
-                candidate_blocks_by_work.insert(std::make_pair(candidate->nChainSealWork, candidate));
+                candidate_blocks_by_work.insert(std::make_pair(GetChainSealWork(*candidate), candidate));
             }
         }
     }
@@ -5116,7 +5292,7 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
         invalid_walk_tip->nStatus |= BLOCK_FAILED_VALID;
         m_blockman.m_dirty_blockindex.insert(invalid_walk_tip);
         setBlockIndexCandidates.erase(invalid_walk_tip);
-        setBlockIndexCandidates.insert(invalid_walk_tip->pprev);
+        AddBlockIndexCandidate(invalid_walk_tip->pprev);
         if (invalid_walk_tip->pprev == to_mark_failed && (to_mark_failed->nStatus & BLOCK_FAILED_VALID)) {
             // We only want to mark the last disconnected block as BLOCK_FAILED_VALID; its children
             // need to be BLOCK_FAILED_CHILD instead.
@@ -5125,10 +5301,10 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
         }
 
         // Add any equal or more work headers to setBlockIndexCandidates
-        auto candidate_it = candidate_blocks_by_work.lower_bound(invalid_walk_tip->pprev->nChainSealWork);
+        auto candidate_it = candidate_blocks_by_work.lower_bound(GetChainSealWork(*invalid_walk_tip->pprev));
         while (candidate_it != candidate_blocks_by_work.end()) {
             if (!CBlockIndexWorkComparator()(candidate_it->second, invalid_walk_tip->pprev)) {
-                setBlockIndexCandidates.insert(candidate_it->second);
+                AddBlockIndexCandidate(candidate_it->second);
                 candidate_it = candidate_blocks_by_work.erase(candidate_it);
             } else {
                 ++candidate_it;
@@ -5164,7 +5340,7 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
         // to setBlockIndexCandidates.
         for (auto& [_, block_index] : m_blockman.m_block_index) {
             if (block_index.IsValid(BLOCK_VALID_TRANSACTIONS) && !(block_index.nStatus & BLOCK_CONFLICT_CHAINLOCK) && block_index.HaveTxsDownloaded() && !setBlockIndexCandidates.value_comp()(&block_index, m_chain.Tip())) {
-                setBlockIndexCandidates.insert(&block_index);
+                AddBlockIndexCandidate(&block_index);
             }
         }
 
@@ -5267,7 +5443,7 @@ bool CChainState::MarkConflictingBlock(BlockValidationState& state, CBlockIndex 
     BlockMap::iterator it = m_blockman.m_block_index.begin();
     while (it != m_blockman.m_block_index.end()) {
         if (it->second.IsValid(BLOCK_VALID_TRANSACTIONS) && !(it->second.nStatus & BLOCK_CONFLICT_CHAINLOCK) && it->second.HaveTxsDownloaded() && !setBlockIndexCandidates.value_comp()(&it->second, m_chain.Tip())) {
-            setBlockIndexCandidates.insert(&it->second);
+            AddBlockIndexCandidate(&it->second);
         }
         it++;
     }
@@ -5308,7 +5484,7 @@ void CChainState::ResetBlockFailureFlags(CBlockIndex *pindex, bool ignore_chainl
             m_blockman.m_dirty_blockindex.insert(&block_index);
             if (block_index.IsValid(BLOCK_VALID_TRANSACTIONS) && block_index.HaveTxsDownloaded() && setBlockIndexCandidates.value_comp()(m_chain.Tip(), &block_index)) {
                 if (ignore_chainlocks || !(block_index.nStatus & BLOCK_CONFLICT_CHAINLOCK)) {
-                    setBlockIndexCandidates.insert(&block_index);
+                    AddBlockIndexCandidate(&block_index);
                 }
             }
             if (&block_index == m_chainman.m_best_invalid) {
@@ -5329,7 +5505,7 @@ void CChainState::ResetBlockFailureFlags(CBlockIndex *pindex, bool ignore_chainl
             m_blockman.m_dirty_blockindex.insert(pindex);
             if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && pindex->HaveTxsDownloaded() && setBlockIndexCandidates.value_comp()(m_chain.Tip(), pindex)) {
                 if (ignore_chainlocks || !(pindex->nStatus & BLOCK_CONFLICT_CHAINLOCK)) {
-                    setBlockIndexCandidates.insert(pindex);
+                    AddBlockIndexCandidate(pindex);
                 }
             }
             if (pindex == m_chainman.m_best_invalid) {
@@ -5378,7 +5554,7 @@ void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pi
             pindex->nSequenceId = nBlockSequenceId++;
             if (m_chain.Tip() == nullptr || !setBlockIndexCandidates.value_comp()(pindex, m_chain.Tip())) {
                 if (!(pindex->nStatus & BLOCK_CONFLICT_CHAINLOCK)) {
-                    setBlockIndexCandidates.insert(pindex);
+                    AddBlockIndexCandidate(pindex);
                 }
             }
             std::pair<std::multimap<CBlockIndex*, CBlockIndex*>::iterator, std::multimap<CBlockIndex*, CBlockIndex*>::iterator> range = m_blockman.m_blocks_unlinked.equal_range(pindex);
@@ -6014,7 +6190,7 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
     // process an unrequested block if it's new and has enough work to
     // advance our tip, and isn't too many blocks ahead.
     bool fAlreadyHave = pindex->nStatus & BLOCK_HAVE_DATA;
-    bool fHasMoreOrSameWork = (m_chain.Tip() ? pindex->nChainSealWork >= m_chain.Tip()->nChainSealWork : true);
+    bool fHasMoreOrSameWork = (m_chain.Tip() ? GetChainSealWork(*pindex) >= GetChainSealWork(*m_chain.Tip()) : true);
     // Blocks that are too out-of-order needlessly limit the effectiveness of
     // pruning, because pruning will not delete block files that contain any
     // blocks which are too close in height to the tip.  Apply this test
@@ -6903,6 +7079,7 @@ void CChainState::UnloadBlockIndex()
     AssertLockHeld(::cs_main);
     nBlockSequenceId = 1;
     setBlockIndexCandidates.clear();
+    m_offtip_candidates.clear();
 }
 
 bool ChainstateManager::LoadBlockIndex()
@@ -6970,11 +7147,11 @@ bool ChainstateManager::LoadBlockIndex()
                 for (CChainState* chainstate : GetAll()) {
                     if (chainstate->reliesOnAssumedValid() ||
                             pindex->nHeight < first_assumed_valid_height) {
-                        chainstate->setBlockIndexCandidates.insert(pindex);
+                        chainstate->AddBlockIndexCandidate(pindex);
                     }
                 }
             }
-            if (pindex->nStatus & BLOCK_FAILED_MASK && (!m_best_invalid || pindex->nChainSealWork > m_best_invalid->nChainSealWork)) {
+            if (pindex->nStatus & BLOCK_FAILED_MASK && (!m_best_invalid || GetChainSealWork(*pindex) > GetChainSealWork(*m_best_invalid))) {
                 m_best_invalid = pindex;
             }
             if (pindex->IsValid(BLOCK_VALID_TREE) && (m_best_header == nullptr || CBlockIndexWorkComparator()(m_best_header, pindex)))
@@ -7230,6 +7407,15 @@ void CChainState::CheckBlockIndex()
 
     assert(forward.size() == m_blockman.m_block_index.size());
 
+    // setBlockIndexCandidates is still in the order of its entries' current values, and every
+    // entry that is neither on top of the tip nor below it is noted in m_offtip_candidates.
+    assert(std::is_sorted(setBlockIndexCandidates.begin(), setBlockIndexCandidates.end(), setBlockIndexCandidates.value_comp()));
+    for (CBlockIndex* candidate : setBlockIndexCandidates) {
+        if (candidate->GetAncestor(m_chain.Height()) != m_chain.Tip() && !m_chain.Contains(candidate)) {
+            assert(m_offtip_candidates.count(candidate));
+        }
+    }
+
     std::pair<std::multimap<CBlockIndex*,CBlockIndex*>::iterator,std::multimap<CBlockIndex*,CBlockIndex*>::iterator> rangeGenesis = forward.equal_range(nullptr);
     CBlockIndex *pindex = rangeGenesis.first->second;
     rangeGenesis.first++;
@@ -7300,6 +7486,18 @@ void CChainState::CheckBlockIndex()
             if (pindex->nStatus & BLOCK_HAVE_DATA) assert(pindex->nTx > 0);
         }
         if (pindex->nStatus & BLOCK_HAVE_UNDO) assert(pindex->nStatus & BLOCK_HAVE_DATA);
+        // Seal-weighted work: each block's is its parent's plus its own weighted proof. A block
+        // whose weight is not known yet has the neutral weight and counts from its base, whose
+        // anchor is the last block below it with a known weight.
+        assert(GetChainSealWork(*pindex) == (pindex->pprev ? GetChainSealWork(*pindex->pprev) : arith_uint256{0}) + GetBlockSealProof(*pindex));
+        if (pindex->m_seal_work_base) {
+            assert(pindex->nSealWeight == 10000);
+            const CBlockIndex* anchor{pindex->m_seal_work_base->anchor};
+            assert(anchor && !anchor->m_seal_work_base);
+            assert(pindex->pprev == anchor || pindex->pprev->m_seal_work_base == pindex->m_seal_work_base);
+        } else if (pindex->pprev) {
+            assert(!pindex->pprev->m_seal_work_base);
+        }
         if (pindex->IsAssumedValid()) {
             // Assumed-valid blocks should have some nTx value.
             assert(pindex->nTx > 0);
@@ -7988,7 +8186,7 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
 
     assert(index);
     index->nChainTx = au_data.nChainTx;
-    snapshot_chainstate.setBlockIndexCandidates.insert(snapshot_start_block);
+    snapshot_chainstate.AddBlockIndexCandidate(snapshot_start_block);
 
     LogPrintf("[snapshot] validated snapshot (%.2f MB)\n",
         coins_cache.DynamicMemoryUsage() / (1000 * 1000));

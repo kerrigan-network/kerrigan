@@ -15,6 +15,7 @@
 #include <sync.h>
 #include <uint256.h>
 
+#include <memory>
 #include <vector>
 
 /**
@@ -128,6 +129,17 @@ enum BlockStatus : uint32_t {
     BLOCK_ASSUMED_VALID      =   256,
 };
 
+class CBlockIndex;
+
+/** Where the cumulative seal-weighted work of blocks not yet connected comes from: anchor is the
+ *  last block below them whose seal weight is known, and every block between it and them counts
+ *  with the neutral weight 10000. Shared by all the blocks on top of one child of the anchor, so
+ *  that the anchor moves for all of them at once when that child is connected. See
+ *  GetChainSealWork(). */
+struct SealWorkBase {
+    const CBlockIndex* anchor{nullptr};
+};
+
 /** The block chain is a tree shaped structure starting with the
  * genesis block at the root, with each block potentially having multiple
  * candidates to be the next block. A blockindex may have multiple pprev pointing
@@ -206,8 +218,13 @@ public:
     //! (memory only) Seal quality score for this block (basis points, 10000 = 1.0x, max 19500 = 1.95x)
     uint64_t nSealWeight{10000};
 
-    //! (memory only) Cumulative PoW * seal_multiplier up to and including this block
+    //! (memory only) Cumulative PoW * seal_multiplier up to and including this block. Exact
+    //! while m_seal_work_base is unset; read it through GetChainSealWork().
     arith_uint256 nChainSealWork{};
+
+    //! (memory only) Set while the block's seal weight is not known yet (ConnectBlock has not
+    //! run on it): GetChainSealWork() then counts from the base's anchor.
+    std::shared_ptr<SealWorkBase> m_seal_work_base;
 
     //! (memory only) Sequential id assigned to distinguish order in which blocks are received.
     int32_t nSequenceId{0};
@@ -398,6 +415,16 @@ protected:
 };
 
 arith_uint256 GetBlockProof(const CBlockIndex& block);
+/** The block's proof weighted by its seal: GetBlockProof() * nSealWeight / 10000, with nSealWeight
+ *  capped at 20000. A block's nChainSealWork is its parent's plus this. */
+arith_uint256 GetBlockSealProof(const CBlockIndex& block);
+/** The block's cumulative seal-weighted work, the fork-choice key: its parent's plus
+ *  GetBlockSealProof(), down to genesis. A block's seal weight is known once ConnectBlock has
+ *  run on it; until then it is the neutral 10000. For a block whose weight is known this is
+ *  nChainSealWork. For any other, it is computed from the last block below it whose weight is
+ *  known, the anchor of its m_seal_work_base, so that it follows that block without being
+ *  touched; its own nChainSealWork went stale as soon as a block below it got its weight. */
+arith_uint256 GetChainSealWork(const CBlockIndex& block);
 /** Return the time it would take to redo the work difference between from and to, assuming the current hashrate corresponds to the difficulty at tip, in seconds. */
 int64_t GetBlockProofEquivalentTime(const CBlockIndex& to, const CBlockIndex& from, const CBlockIndex& tip, const Consensus::Params&);
 /** Find the forking point between two chain tips. */
