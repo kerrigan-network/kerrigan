@@ -1114,8 +1114,17 @@ void SendCoinsDialog::useAvailableBalance(SendCoinsEntry* entry)
     m_coin_control->fAllowWatchOnly = model->wallet().privateKeysDisabled() && !model->wallet().hasExternalSigner();
 
     // Calculate available amount to send.
-    CAmount amount = payFromShielded() ? shieldedAvailableBalance(/*selected_only=*/!m_selected_notes.empty())
-                                       : model->wallet().getAvailableBalance(*m_coin_control);
+    CAmount amount;
+    if (payFromShielded()) {
+        amount = shieldedAvailableBalance(/*selected_only=*/!m_selected_notes.empty());
+    } else if (isShieldedSend()) {
+        // A shielded send spends confirmed coins only, as it selects them
+        CCoinControl coin_control{*m_coin_control};
+        coin_control.m_min_depth = 1;
+        amount = model->wallet().getAvailableBalance(coin_control);
+    } else {
+        amount = model->wallet().getAvailableBalance(*m_coin_control);
+    }
     for (int i = 0; i < ui->entries->count(); ++i) {
         SendCoinsEntry* e = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
         if (e && !e->isHidden() && e != entry) {
